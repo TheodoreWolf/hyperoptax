@@ -51,6 +51,35 @@ fits exactly.
 Grid search builds the full Cartesian product during ``init``. If the grid size
 is not divisible by ``n_parallel``, its incomplete final batch is omitted.
 
+How Bayesian search models the objective
+----------------------------------------
+
+The Gaussian process never sees raw values. Inputs are mapped to the unit cube
+(log spaces in log coordinates) and outputs are standardized at every fit, so
+results do not depend on the units of either. Length scales and an observation
+noise variance are fitted by MAP under log-normal priors; pass
+``length_scale_prior=None`` or ``noise_prior=None`` to ``init`` for maximum
+likelihood. Acquisition settings such as ``EI(xi=...)`` are in standardized
+output units.
+
+The first ``n_warmup`` evaluations follow a randomised Sobol design. Its
+randomisation is fixed by ``BayesianSearch.init(space, key=...)``, so pass a
+different key for each seed.
+
+The model runs in JAX's default precision. Float64 gives better-conditioned
+fits and is recommended:
+
+.. code-block:: python
+
+   import jax
+
+   jax.config.update("jax_enable_x64", True)
+
+This flag is global, so it also changes the default precision of your own JAX
+code. Proposed float parameters are always returned as float32.
+:meth:`~hyperoptax.bayesian.BayesianSearch.predict` returns the posterior mean
+and standard deviation in the objective's original units.
+
 Loop APIs
 ---------
 

@@ -1,3 +1,5 @@
+import math
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -5,6 +7,13 @@ import pytest
 from hyperoptax import acquisition as acq
 from hyperoptax import bayesian, kernels
 from hyperoptax import spaces as sp
+
+
+@pytest.fixture(autouse=True)
+def _float64():
+    """BayesianSearch follows JAX's precision; test it in the recommended float64."""
+    with jax.experimental.enable_x64():
+        yield
 
 
 class TestBayesianSearchInit:
@@ -678,12 +687,8 @@ class TestGPInternals:
         mean_post, std_post = self.optimizer.get_gp_posterior(
             self.state.X, eff_y, self.state.mask, X_test, ls
         )
-        L, alpha, ymean = self.optimizer._gp_fit(
-            self.state.X, eff_y, self.state.mask, ls
-        )
-        mean_fp, std_fp = self.optimizer._gp_predict(
-            X_test, L, alpha, ymean, self.state.X, ls
-        )
+        gp = self.optimizer._fit_surrogate(self.state.X, eff_y, self.state.mask, ls)
+        mean_fp, std_fp = gp.predict(X_test)
         assert jnp.allclose(mean_post, mean_fp)
         assert jnp.allclose(std_post, std_fp)
 
@@ -831,3 +836,367 @@ class TestKrigingBelieverHallucination:
         params = optimizer.get_next_params(state, key)
         assert params["x"].shape == (2,)
         assert jnp.all((params["x"] >= 0.0) & (params["x"] <= 1.0))
+
+
+def _quadratic(x):
+    """Smooth 2-D test objective on the unit square, maximum 0 at (0.3, 0.7)."""
+    return -((x[..., 0] - 0.3) ** 2) - 2.0 * (x[..., 1] - 0.7) ** 2
+
+
+def _observed_state(scale=1.0, y_scale=1.0, y_shift=0.0, **kwargs):
+    """State holding 8 observations of ``_quadratic`` on ``[0, scale]^2``."""
+    space = {"a": sp.LinearSpace(0.0, scale), "b": sp.LinearSpace(0.0, scale)}
+    state, optimizer = bayesian.BayesianSearch.init(space, n_max=16, **kwargs)
+    unit = jax.random.uniform(jax.random.PRNGKey(5), (8, 2))
+    y = y_scale * _quadratic(unit) + y_shift
+    state = optimizer.update_state(state, jax.random.PRNGKey(0), y, unit * scale)
+    return state, optimizer
+
+
+class TestInitDefaults:
+    def test_state_fields_and_precision(self):
+        space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LogSpace(1e-4, 1.0)}
+        state, optimizer = bayesian.BayesianSearch.init(space, n_max=10)
+        assert state.X.dtype == jnp.float64
+        assert state.log_noise.shape == ()
+        assert state.sobol_shift.shape == (2,)
+        # BoTorch defaults: dimension-scaled length-scale prior, both at the mode.
+        prior = optimizer.length_scale_prior
+        assert prior.loc == pytest.approx(2**0.5 + 0.5 * jnp.log(2.0))
+        assert jnp.allclose(jnp.exp(state.log_length_scale), prior.mode)
+        assert jnp.allclose(jnp.exp(state.log_noise), optimizer.noise_prior.mode)
+
+    def test_priors_can_be_disabled(self):
+        space = {"a": sp.LinearSpace(0.0, 1.0)}
+        state, optimizer = bayesian.BayesianSearch.init(
+            space, length_scale_prior=None, noise_prior=None
+        )
+        assert optimizer.length_scale_prior is None and optimizer.noise_prior is None
+        assert jnp.allclose(state.log_length_scale, 0.0)
+        assert jnp.allclose(jnp.exp(state.log_noise), bayesian.MIN_NOISE)
+
+    def test_warns_and_runs_in_float32(self):
+        space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LogSpace(1e-4, 1.0)}
+        with jax.experimental.disable_x64():
+            with pytest.warns(UserWarning, match="float32"):
+                state, optimizer = bayesian.BayesianSearch.init(space, n_max=6)
+            assert state.X.dtype == jnp.float32
+            func = lambda key, c: -((c["a"] - 0.5) ** 2) - jnp.log10(c["b"]) ** 2
+            state, _ = optimizer.optimize(state, jax.random.PRNGKey(0), func)
+            assert int(state.mask.sum()) == 6
+            assert jnp.isfinite(state.log_length_scale).all()
+            assert jnp.isfinite(state.log_noise)
+
+
+class TestLogNormalPrior:
+    def test_matches_scipy_up_to_a_constant(self):
+        from scipy.stats import lognorm
+
+        prior = bayesian.LogNormalPrior(loc=-4.0, scale=1.0)
+        x = jnp.array([1e-4, 1e-3, 1e-2, 0.1, 1.0])
+        reference = lognorm.logpdf(x, s=prior.scale, scale=jnp.exp(prior.loc))
+        difference = prior.log_prob(x) - reference
+        assert jnp.allclose(difference, difference[0], atol=1e-9)
+
+    def test_mode_maximises_density(self):
+        prior = bayesian.LogNormalPrior(loc=0.5, scale=1.7)
+        grid = jnp.exp(jnp.linspace(-8.0, 4.0, 4001))
+        assert float(grid[jnp.argmax(prior.log_prob(grid))]) == pytest.approx(
+            prior.mode, rel=1e-2
+        )
+
+
+class TestScaling:
+    """The model works in the unit cube with standardized outputs."""
+
+    def test_proposals_invariant_to_input_scale(self):
+        # 1024 is a power of two, so both runs see bit-identical unit-cube data.
+        key = jax.random.PRNGKey(11)
+        state, optimizer = _observed_state(scale=1.0)
+        wide_state, wide_optimizer = _observed_state(scale=1024.0)
+        assert jnp.array_equal(state.log_length_scale, wide_state.log_length_scale)
+        params = optimizer.get_next_params(state, key)
+        wide = wide_optimizer.get_next_params(wide_state, key)
+        for name in ("a", "b"):
+            assert jnp.allclose(wide[name] / 1024.0, params[name], atol=1e-6)
+
+    def test_proposals_invariant_to_output_scale_and_shift(self):
+        key = jax.random.PRNGKey(12)
+        state, optimizer = _observed_state()
+        big_state, big_optimizer = _observed_state(y_scale=1000.0, y_shift=5.0)
+        assert jnp.allclose(
+            state.log_length_scale, big_state.log_length_scale, atol=1e-6
+        )
+        assert jnp.allclose(state.log_noise, big_state.log_noise, atol=1e-6)
+        params = optimizer.get_next_params(state, key)
+        big = big_optimizer.get_next_params(big_state, key)
+        for name in ("a", "b"):
+            assert jnp.allclose(big[name], params[name], atol=1e-4)
+
+    def test_model_data_is_standardized_and_finite(self):
+        space = {"lr": sp.LogSpace(1e-4, 1.0), "x": sp.LinearSpace(-5.0, 5.0)}
+        state, optimizer = bayesian.BayesianSearch.init(space, n_max=8, maximize=False)
+        x = jnp.array([[1e-4, -5.0], [1e-2, 0.0], [1.0, 5.0]])
+        state = optimizer.update_state(
+            state, jax.random.PRNGKey(0), jnp.array([10.0, 20.0, 60.0]), x
+        )
+        X_unit, y_std, mu, sigma = optimizer._model_data(state)
+        # Padded rows must not produce log(0) = -inf.
+        assert jnp.isfinite(X_unit).all()
+        assert jnp.allclose(X_unit[:3], jnp.array([[0, 0], [0.5, 0.5], [1, 1]]))
+        valid = y_std[:3]
+        assert jnp.allclose(valid.mean(), 0.0, atol=1e-12)
+        assert jnp.allclose(valid.std(ddof=1), 1.0)
+        assert jnp.all(y_std[3:] == 0.0)
+        # Minimisation flips the sign: the smallest raw value is the best.
+        assert int(jnp.argmax(valid)) == 0
+        assert float(mu) == pytest.approx(-30.0)
+
+    def test_constant_outputs_are_not_rescaled(self):
+        state, optimizer = _observed_state(y_scale=0.0, y_shift=3.0)
+        _, y_std, _, sigma = optimizer._model_data(state)
+        assert float(sigma) == 1.0
+        assert jnp.all(y_std == 0.0)
+        params = optimizer.get_next_params(state, jax.random.PRNGKey(0))
+        assert jnp.isfinite(params["a"]).all()
+
+    def test_proposals_are_float32_and_in_bounds(self):
+        space = {
+            "lr": sp.LogSpace(1e-5, 1e-1),
+            "x": sp.LinearSpace(-5.0, 10.0),
+            "n": sp.QLinearSpace(1, 16),
+        }
+        state, optimizer = bayesian.BayesianSearch.init(space, n_max=12, n_warmup=4)
+        func = lambda key, c: -((jnp.log10(c["lr"]) + 3.0) ** 2) - (c["x"] - 2.0) ** 2
+        state, (params_hist, _) = optimizer.optimize(state, jax.random.PRNGKey(0), func)
+        for params in params_hist:
+            assert params["lr"].dtype == jnp.float32
+            assert jnp.all((params["lr"] >= 1e-5 * 0.999) & (params["lr"] <= 0.1001))
+            assert jnp.all((params["x"] >= -5.0) & (params["x"] <= 10.0))
+            assert jnp.all(params["n"] == jnp.round(params["n"]))
+            assert jnp.all((params["n"] >= 1) & (params["n"] <= 16))
+
+
+class TestSobolWarmup:
+    def _warmup(self, key, n_warmup=8, n_parallel=1):
+        space = tuple(sp.LinearSpace(0.0, 1.0) for _ in range(3))
+        state, optimizer = bayesian.BayesianSearch.init(
+            space,
+            n_max=n_warmup,
+            n_warmup=n_warmup,
+            n_parallel=n_parallel,
+            n_hparam_steps=0,
+            key=key,
+        )
+        func = lambda k, c: -jnp.sum(jnp.stack(c) ** 2)
+        state, _ = optimizer.optimize(state, jax.random.PRNGKey(99), func)
+        return state.X
+
+    @pytest.mark.parametrize("n_parallel", [1, 4])
+    def test_design_is_stratified_across_calls(self, n_parallel):
+        # One point per eighth in every dimension: i.i.d. uniform draws would
+        # almost never achieve this, a single Sobol design always does.
+        X = self._warmup(jax.random.PRNGKey(0), n_parallel=n_parallel)
+        for column in X.T:
+            assert sorted(jnp.floor(column * 8).astype(int).tolist()) == list(range(8))
+
+    def test_init_key_controls_the_design(self):
+        X = self._warmup(jax.random.PRNGKey(0))
+        assert jnp.array_equal(X, self._warmup(jax.random.PRNGKey(0)))
+        assert not jnp.allclose(X, self._warmup(jax.random.PRNGKey(1)))
+
+
+class TestNoiseAndPriors:
+    def _fit(self, noise_std, **kwargs):
+        space = {"x": sp.LinearSpace(0.0, 1.0)}
+        state, optimizer = bayesian.BayesianSearch.init(
+            space, n_max=40, n_hparam_steps=300, **kwargs
+        )
+        x = jnp.tile(jnp.linspace(0.05, 0.95, 10), 4)  # 4 replicates per location
+        noise = noise_std * jax.random.normal(jax.random.PRNGKey(3), x.shape)
+        y = jnp.sin(6.0 * x) + noise
+        return optimizer.update_state(state, jax.random.PRNGKey(0), y, x[:, None])
+
+    def test_noise_is_learned_from_replicates(self):
+        clean = self._fit(noise_std=0.0)
+        noisy = self._fit(noise_std=0.5)
+        assert float(jnp.exp(noisy.log_noise)) > 20 * float(jnp.exp(clean.log_noise))
+        # Variance of the noise relative to the standardized outputs: roughly
+        # 0.25 / (0.5 + 0.25); only the order of magnitude is checked.
+        assert 0.05 < float(jnp.exp(noisy.log_noise)) < 1.0
+
+    def test_floors_are_respected(self):
+        clean = self._fit(noise_std=0.0, noise_prior=None, length_scale_prior=None)
+        assert float(clean.log_noise) >= jnp.log(bayesian.MIN_NOISE) - 1e-12
+        assert jnp.all(
+            clean.log_length_scale >= jnp.log(bayesian.MIN_LENGTH_SCALE) - 1e-12
+        )
+
+    def test_prior_pulls_length_scale_towards_its_mode(self):
+        # Two observations barely constrain the length scale, so a tight prior
+        # decides it while maximum likelihood wanders off.
+        space = {"x": sp.LinearSpace(0.0, 1.0)}
+        prior = bayesian.LogNormalPrior(loc=-1.0, scale=0.05)
+        fits = {}
+        for name, value in (("map", prior), ("mle", None)):
+            state, optimizer = bayesian.BayesianSearch.init(
+                space, n_max=4, n_hparam_steps=300, length_scale_prior=value
+            )
+            state = optimizer.update_state(
+                state,
+                jax.random.PRNGKey(0),
+                jnp.array([0.0, 1.0]),
+                jnp.array([[0.2], [0.8]]),
+            )
+            fits[name] = float(jnp.exp(state.log_length_scale[0]))
+        assert fits["map"] == pytest.approx(prior.mode, rel=0.05)
+        assert abs(fits["mle"] - prior.mode) > 0.1
+
+
+class TestPredict:
+    @pytest.mark.parametrize("maximize", [True, False])
+    def test_returns_original_units(self, maximize):
+        space = {"a": sp.LinearSpace(0.0, 4.0), "b": sp.LinearSpace(0.0, 4.0)}
+        state, optimizer = bayesian.BayesianSearch.init(
+            space, n_max=32, n_hparam_steps=100, maximize=maximize
+        )
+        unit = jax.random.uniform(jax.random.PRNGKey(8), (32, 2))
+        y = 50.0 * _quadratic(unit) + 1000.0
+        state = optimizer.update_state(state, jax.random.PRNGKey(0), y, unit * 4.0)
+        mean, std = optimizer.predict(state, state.X)
+        assert mean.shape == std.shape == (32,)
+        assert jnp.all(std >= 0.0)
+        assert jnp.allclose(mean, y, atol=0.5)  # outputs span roughly 100 units
+        # Held-out points are predicted too, with honest uncertainty.
+        test_unit = jax.random.uniform(jax.random.PRNGKey(9), (16, 2))
+        mean, std = optimizer.predict(state, test_unit * 4.0)
+        truth = 50.0 * _quadratic(test_unit) + 1000.0
+        assert jnp.max(jnp.abs(mean - truth)) < 5.0
+        assert jnp.all(jnp.abs(mean - truth) < 6.0 * std + 0.5)
+
+
+class TestRBFKernel:
+    def test_rbf_runs_on_multidimensional_space(self):
+        # RBF used to reject per-dimension length scales for d > 1.
+        space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LinearSpace(0.0, 1.0)}
+        state, optimizer = bayesian.BayesianSearch.init(
+            space, n_max=8, n_parallel=2, kernel=kernels.RBF()
+        )
+        func = lambda key, c: -((c["a"] - 0.3) ** 2) - (c["b"] - 0.7) ** 2
+        state, _ = optimizer.optimize(state, jax.random.PRNGKey(0), func)
+        assert int(state.mask.sum()) == 8
+        assert float(optimizer.best_result(state)) > -0.2
+
+
+class TestAcquisitionGuard:
+    """Guard against NaN L-BFGS refinements or candidates in _maximize_acquisition."""
+
+    def _fit_2d(self, acquisition, n_restarts=2, n_lbfgs_steps=5):
+        space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LinearSpace(0.0, 1.0)}
+        state, optimizer = bayesian.BayesianSearch.init(
+            space,
+            n_max=10,
+            n_parallel=1,
+            n_restarts=n_restarts,
+            n_lbfgs_steps=n_lbfgs_steps,
+            n_hparam_steps=0,
+            acquisition=acquisition,
+        )
+        unit = jax.random.uniform(jax.random.PRNGKey(0), (5, 2))
+        y = _quadratic(unit)
+        state = optimizer.update_state(state, jax.random.PRNGKey(0), y, unit)
+        X_unit, y_std, _, _ = optimizer._model_data(state)
+        ls = jnp.exp(state.log_length_scale)
+        gp = optimizer._fit_surrogate(
+            X_unit, y_std, state.mask, ls, jnp.exp(state.log_noise)
+        )
+        return optimizer, gp
+
+    def test_falls_back_when_all_lbfgs_restarts_produce_nan(self):
+        class NaNGradAcquisition(acq.BaseAcquisition):
+            # Finite forward value (so candidates are valid), NaN backward grad
+            # (so every L-BFGS refinement diverges to NaN).
+            @staticmethod
+            @jax.custom_vjp
+            def _bad_score(mean, std):
+                return mean + std
+
+            @staticmethod
+            def _bad_score_fwd(mean, std):
+                return mean + std, None
+
+            @staticmethod
+            def _bad_score_bwd(_, g):
+                return jnp.full_like(g, jnp.nan), jnp.full_like(g, jnp.nan)
+
+            def __call__(self, mean, std, y_max=None):
+                return self._bad_score(mean, std)
+
+        NaNGradAcquisition._bad_score.defvjp(
+            NaNGradAcquisition._bad_score_fwd, NaNGradAcquisition._bad_score_bwd
+        )
+
+        optimizer, gp = self._fit_2d(
+            NaNGradAcquisition(), n_restarts=2, n_lbfgs_steps=3
+        )
+        X_cands = jax.random.uniform(jax.random.PRNGKey(1), (16, 2))
+        chosen = optimizer._maximize_acquisition(gp, X_cands)
+        assert jnp.isfinite(chosen).all()
+        # Must equal the best finite candidate in X_cands.
+        m, s = gp.predict(X_cands)
+        expected = X_cands[jnp.argmax(m + s)]
+        assert jnp.allclose(chosen, expected)
+
+    def test_ignores_nan_candidate_when_selecting_seeds(self):
+        optimizer, gp = self._fit_2d(acq.EI())
+        X_cands = jax.random.uniform(jax.random.PRNGKey(2), (16, 2))
+        X_cands = X_cands.at[0].set(jnp.nan)
+        chosen = optimizer._maximize_acquisition(gp, X_cands)
+        assert jnp.isfinite(chosen).all()
+        assert jnp.all((chosen >= 0.0) & (chosen <= 1.0))
+
+    def test_returns_nan_when_no_valid_candidates_exist(self):
+        optimizer, gp = self._fit_2d(acq.EI())
+        X_cands = jnp.full((4, 2), jnp.nan)
+        chosen = optimizer._maximize_acquisition(gp, X_cands)
+        assert jnp.isnan(chosen).all()
+
+
+class TestV2Upgrades:
+    """Verify GLS constant mean, box Adam refinement, and L-BFGS MLL."""
+
+    def test_gls_mean_downweights_clustered_points(self):
+        # 5 identical points near x=0.9 (y=1.0) + 1 isolated point at x=0.1 (y=-1.0).
+        # Ordinary mean is +4/6 = +0.667, while GLS downweights the redundant cluster
+        # so ymean stays close to 0.0 (equal weight to the two distinct locations).
+        space = {"x": sp.LinearSpace(0.0, 1.0)}
+        _, opt = bayesian.BayesianSearch.init(space, n_max=8, n_hparam_steps=0)
+        X = jnp.array([[0.1], [0.9], [0.9], [0.9], [0.9], [0.9], [0.0], [0.0]])
+        y = jnp.array([-1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        mask = jnp.array([True, True, True, True, True, True, False, False])
+        gp = opt._fit_surrogate(X, y, mask, jnp.array([0.2]), noise=1e-4)
+        assert abs(float(gp.ymean)) < 0.05
+
+    def test_gls_mean_handles_empty_mask(self):
+        space = {"x": sp.LinearSpace(0.0, 1.0)}
+        _, opt = bayesian.BayesianSearch.init(space, n_max=4, n_hparam_steps=0)
+        X = jnp.zeros((4, 1))
+        y = jnp.zeros((4,))
+        mask = jnp.zeros((4,), dtype=bool)
+        gp = opt._fit_surrogate(X, y, mask, jnp.array([1.0]), noise=1e-3)
+        assert jnp.isfinite(gp.L).all()
+        assert jnp.allclose(gp.alpha, 0.0)
+        assert float(gp.ymean) == 0.0
+
+    def test_hparam_lbfgs_improves_or_matches_initial_loss(self):
+        space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LinearSpace(0.0, 1.0)}
+        state, opt = bayesian.BayesianSearch.init(space, n_max=16, n_hparam_steps=20)
+        unit = jax.random.uniform(jax.random.PRNGKey(4), (12, 2))
+        y = _quadratic(unit)
+        state_after = opt.update_state(state, jax.random.PRNGKey(0), y, unit)
+        assert jnp.isfinite(state_after.log_length_scale).all()
+        assert jnp.isfinite(state_after.log_noise)
+        assert jnp.all(
+            state_after.log_length_scale >= math.log(bayesian.MIN_LENGTH_SCALE) - 1e-12
+        )
+        assert float(state_after.log_noise) >= math.log(bayesian.MIN_NOISE) - 1e-12

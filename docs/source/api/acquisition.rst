@@ -2,8 +2,9 @@ Acquisition and hallucination strategies
 ========================================
 
 Bayesian search scores candidate points with an acquisition function.
-Probability of improvement is the default; expected improvement and upper
-confidence bound are also available.
+Expected improvement (:class:`~hyperoptax.acquisition.EI`) is the default;
+log expected improvement (:class:`~hyperoptax.acquisition.LogEI`),
+probability of improvement, and upper confidence bound are also available.
 
 Parallel Bayesian batches are selected sequentially. After each selection, a
 hallucination strategy supplies a temporary objective value so the following

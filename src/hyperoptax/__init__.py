@@ -6,11 +6,12 @@ from hyperoptax.acquisition import (
     UCB,
     BaseHallucination,
     ConstantHallucination,
+    LogEI,
     MeanHallucination,
     SampleHallucination,
     UCBHallucination,
 )
-from hyperoptax.bayesian import BayesianSearch
+from hyperoptax.bayesian import BayesianSearch, LogNormalPrior
 from hyperoptax.grid import GridSearch
 
 # Kernels
@@ -41,6 +42,7 @@ __all__ = [
     "QLogSpace",
     # Acquisition functions
     "EI",
+    "LogEI",
     "PI",
     "UCB",
     "BaseHallucination",
@@ -51,4 +53,6 @@ __all__ = [
     # Kernels
     "Matern",
     "RBF",
+    # Hyperparameter priors
+    "LogNormalPrior",
 ]

@@ -90,6 +90,111 @@ class TestEI:
         assert jnp.allclose(X[argmax], jnp.array([[0.0, 0.0]]))
 
 
+class TestLogEI:
+    def test_matches_log_of_ei_where_ei_does_not_underflow(self):
+        # z in [-3, 10]: plain EI has not yet lost precision in float32.
+        mean = jnp.array([-1.5, -1.0, 0.0, 0.5, 2.0, 10.0])
+        std = jnp.array([0.5, 0.5, 0.3, 0.4, 0.5, 1.0])
+        y_max = jnp.array(0.0)
+        for xi in (0.0, 0.01):
+            log_ei = acq.LogEI(xi=xi)(mean, std, y_max=y_max)
+            expected = jnp.log(acq.EI(xi=xi)(mean, std, y_max=y_max))
+            assert jnp.allclose(log_ei, expected, rtol=1e-6, atol=1e-6)
+
+        # In float64, plain EI is still accurate at z = -6 (crosses _LOG_H_BOUND=-3.5).
+        with jax.experimental.enable_x64():
+            m64 = jnp.array([-3.0, -1.75, -1.0, 0.0, 2.0], dtype=jnp.float64)
+            s64 = jnp.full_like(m64, 0.5)
+            y64 = jnp.array(0.0, dtype=jnp.float64)
+            assert jnp.allclose(
+                acq.LogEI(xi=0.0)(m64, s64, y_max=y64),
+                jnp.log(acq.EI(xi=0.0)(m64, s64, y_max=y64)),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+    def test_extreme_negative_tail_values_and_gradients(self):
+        log_ei = acq.LogEI(xi=0.0)
+        # z = -10, -50, -500, -1e4: plain EI underflows to 0.0 here.
+        zs = jnp.array([-10.0, -50.0, -500.0, -1e4])
+        std = jnp.ones_like(zs)
+        y_max = jnp.array(0.0)
+
+        vals = log_ei(zs, std, y_max=y_max)
+        assert jnp.isfinite(vals).all()
+        # Monotonically increasing in mean.
+        assert jnp.all(jnp.diff(vals) < 0.0)
+
+        # Asymptotic check: log(phi(z) / z^2) = -z^2/2 - log(2pi)/2 - 2 log|z|
+        asymp = -0.5 * zs**2 - 0.5 * jnp.log(2.0 * jnp.pi) - 2.0 * jnp.log(-zs)
+        assert jnp.allclose(vals[-2:], asymp[-2:], rtol=1e-5)
+
+        # Gradients w.r.t. mean and std must stay finite and strictly positive.
+        grad_m, grad_s = jax.vmap(
+            jax.grad(
+                lambda m, s: log_ei(m[None], s[None], y_max=y_max)[0],
+                argnums=(0, 1),
+            )
+        )(zs, std)
+        assert jnp.isfinite(grad_m).all() and jnp.all(grad_m > 0.0)
+        assert jnp.isfinite(grad_s).all() and jnp.all(grad_s > 0.0)
+        # Asymptotically d/dz log h(z) = Phi(z) / h(z) ~ -z.
+        assert jnp.allclose(grad_m[-2:], -zs[-2:], rtol=1e-4)
+
+    def test_float32_tail_stability(self):
+        with jax.experimental.disable_x64():
+            log_ei = acq.LogEI()
+            zs = jnp.array([-1000.0, -100.0, -10.0, -3.5, 0.0, 5.0], dtype=jnp.float32)
+            std = jnp.ones_like(zs)
+            y_max = jnp.array(0.0, dtype=jnp.float32)
+            vals = log_ei(zs, std, y_max=y_max)
+            one = jnp.ones(1, dtype=jnp.float32)
+            grad_m = jax.vmap(
+                jax.grad(lambda m: log_ei(m[None], one, y_max=y_max)[0])
+            )(zs)
+            assert vals.dtype == jnp.float32
+            assert jnp.isfinite(vals).all()
+            assert jnp.isfinite(grad_m).all()
+            assert jnp.all(grad_m > 0.0)
+
+    def test_zero_std_edge_cases(self):
+        log_ei = acq.LogEI(xi=0.0)
+        mean = jnp.array([2.0, 1.0, 0.0])
+        std = jnp.array([0.0, 0.0, 0.0])
+        y_max = jnp.array(1.0)
+        vals = log_ei(mean, std, y_max=y_max)
+        assert float(vals[0]) == pytest.approx(0.0)  # log(2 - 1)
+        assert vals[1] == -jnp.inf
+        assert vals[2] == -jnp.inf
+
+    def test_get_argmax_and_jit_and_default_y_max(self):
+        log_ei = acq.LogEI(xi=0.0)
+        mean = jnp.array([2.0, 1.0, 0.5])
+        std = jnp.array([0.1, 0.1, 0.2])
+        seen_mask = jnp.array([True, False, False])
+        idx = jax.jit(log_ei.get_argmax)(mean, std, seen_mask)
+        assert int(idx[0]) in (1, 2)
+        assert jnp.allclose(
+            log_ei(mean, std, y_max=None),
+            log_ei(mean, std, y_max=jnp.max(mean)),
+        )
+
+    def test_works_with_bayesian_search(self):
+        from hyperoptax import BayesianSearch, LinearSpace
+
+        space = {"x": LinearSpace(0.0, 1.0), "y": LinearSpace(0.0, 1.0)}
+        state, optimizer = BayesianSearch.init(
+            space, n_max=10, n_parallel=1, acquisition=acq.LogEI()
+        )
+        state, _ = optimizer.optimize(
+            state,
+            jax.random.PRNGKey(0),
+            lambda key, c: -((c["x"] - 0.3) ** 2) - (c["y"] - 0.7) ** 2,
+        )
+        assert int(state.mask.sum()) == 10
+        assert jnp.isfinite(optimizer.best_result(state))
+
+
 class TestPI:
     def test_pi_output_is_probability(self):
         pi = acq.PI(xi=0.01)

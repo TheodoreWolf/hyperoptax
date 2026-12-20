@@ -68,6 +68,13 @@ class TPESearch(bayesian.BayesianSearch):
         )
         return state, optimizer
 
+    def _random_select(self, state, key, X_cands):
+        """Randomly pick n_parallel candidates (used during warmup)."""
+        idxs = jax.random.choice(
+            key, self.n_candidates, (self.n_parallel,), replace=False
+        )
+        return X_cands[idxs]  # (n_parallel, n_params)
+
     def _leaf_kinds(self, space):
         leaves = jax.tree.leaves(space, is_leaf=lambda x: isinstance(x, sp.Space))
         return [_classify_leaf(leaf) for leaf in leaves]
@@ -294,7 +301,7 @@ class TPESearch(bayesian.BayesianSearch):
 
         X_cands = utils.sample_space_array(
             state.space, key_sample, self.n_candidates
-        ).astype(jnp.float32)
+        ).astype(state.X.dtype)
 
         xs_raw = jax.lax.cond(
             state.mask.sum() < self.n_warmup,

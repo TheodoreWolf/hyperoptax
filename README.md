@@ -57,6 +57,7 @@ state, optimizer = BayesianSearch.init(
     n_max=80,
     n_parallel=4,
     maximize=False,
+    key=jax.random.PRNGKey(1),  # randomises the Sobol initial design
 )
 state, (params_history, results_history) = optimizer.optimize_scan(
     state,

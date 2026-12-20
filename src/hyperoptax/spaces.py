@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -20,6 +21,14 @@ class Space(ABC):
 
     def transform(self, value):
         return value
+
+    def to_unit(self, value) -> jax.Array:
+        """Map a value in the space to model coordinates in ``[0, 1]``."""
+        raise NotImplementedError
+
+    def from_unit(self, u) -> jax.Array:
+        """Inverse of :meth:`to_unit` (before :meth:`transform` is applied)."""
+        raise NotImplementedError
 
 
 @jax.tree_util.register_dataclass
@@ -46,6 +55,13 @@ class LinearSpace(Space):
                 key, shape=(1,), minval=self.lower_bound, maxval=self.upper_bound
             )
         )
+
+    def to_unit(self, value) -> jax.Array:
+        span = self.upper_bound - self.lower_bound
+        return (jnp.asarray(value, dtype=float) - self.lower_bound) / span
+
+    def from_unit(self, u) -> jax.Array:
+        return self.lower_bound + u * (self.upper_bound - self.lower_bound)
 
 
 @jax.tree_util.register_dataclass
@@ -83,6 +99,14 @@ class DiscreteSpace(Space):
         snapped = vals[jnp.argmin(jnp.abs(vals[:, None] - flat[None, :]), axis=0)]
         return snapped.reshape(value.shape)
 
+    def to_unit(self, value) -> jax.Array:
+        # A single-valued space has zero span; any unit coordinate maps back to it.
+        span = (self.upper_bound - self.lower_bound) or 1.0
+        return (jnp.asarray(value, dtype=float) - self.lower_bound) / span
+
+    def from_unit(self, u) -> jax.Array:
+        return self.lower_bound + u * (self.upper_bound - self.lower_bound)
+
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
@@ -115,6 +139,17 @@ class LogSpace(LinearSpace):
                 maxval=log_transform(self.upper_bound, self.base),
             )
         )
+
+    def to_unit(self, value) -> jax.Array:
+        # Affine in log space, so equal steps in u are equal ratios in value.
+        log_lower, log_upper = math.log(self.lower_bound), math.log(self.upper_bound)
+        return (jnp.log(jnp.asarray(value, dtype=float)) - log_lower) / (
+            log_upper - log_lower
+        )
+
+    def from_unit(self, u) -> jax.Array:
+        log_lower, log_upper = math.log(self.lower_bound), math.log(self.upper_bound)
+        return jnp.exp(log_lower + u * (log_upper - log_lower))
 
 
 # TODO: maybe use something more robust than astype?
