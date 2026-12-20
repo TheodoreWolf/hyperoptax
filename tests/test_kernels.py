@@ -75,6 +75,32 @@ class TestMatern:
             kernels.Matern(length_scale=1.0, nu=3.0)
 
 
+class TestARD:
+    """Per-dimension length scales equal an isotropic kernel on rescaled inputs."""
+
+    a = jnp.array([[0.1, 2.0, -1.0], [0.4, 0.5, 3.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+    b = jnp.array([[0.3, 1.0, 0.0], [2.0, -2.0, 0.5]])
+    ls = jnp.array([0.5, 2.0, 4.0])
+
+    @pytest.mark.parametrize(
+        "kernel",
+        [kernels.RBF(), kernels.Matern(nu=0.5), kernels.Matern(nu=2.5)],
+    )
+    def test_vector_length_scale(self, kernel):
+        K = kernel(self.a, self.b, length_scale=self.ls)
+        assert K.shape == (4, 2)
+        expected = kernel(self.a / self.ls, self.b / self.ls, length_scale=1.0)
+        assert jnp.allclose(K, expected, atol=1e-6)
+        # ...and it really is anisotropic.
+        assert not jnp.allclose(K, kernel(self.a, self.b, length_scale=1.0))
+
+    def test_unset_length_scale_defaults_to_one(self):
+        assert kernels.RBF().length_scale is None
+        assert jnp.allclose(
+            kernels.RBF()(self.a, self.b), kernels.RBF(length_scale=1.0)(self.a, self.b)
+        )
+
+
 class TestBaseKernel:
     def test_base_kernel_call_raises(self):
         class MinimalKernel(kernels.BaseKernel):
@@ -83,3 +109,63 @@ class TestBaseKernel:
 
         with pytest.raises(NotImplementedError):
             MinimalKernel()(x, y)
+
+
+def _naive_cdist(a: jax.Array, b: jax.Array) -> jax.Array:
+    d2 = jnp.sum((a[:, None] - b[None, :]) ** 2, axis=-1)
+    safe = jnp.where(d2 == 0, jnp.ones_like(d2), d2)
+    return jnp.where(d2 == 0, jnp.zeros_like(d2), jnp.sqrt(safe))
+
+
+class TestCdist:
+    def test_matches_naive_values_and_gradients(self):
+        k1, k2 = jax.random.split(jax.random.PRNGKey(0))
+        a = jax.random.normal(k1, (12, 16))
+        b = jax.random.normal(k2, (9, 16))
+
+        assert jnp.allclose(kernels.cdist(a, b), _naive_cdist(a, b), atol=1e-6)
+        assert jnp.allclose(kernels.cdist(a, a), _naive_cdist(a, a), atol=1e-6)
+        assert jnp.all(jnp.diag(kernels.cdist(a, a)) == 0.0)
+
+        # Single-point query and empty-batch edge cases.
+        assert jnp.allclose(kernels.cdist(a[:1], b), _naive_cdist(a[:1], b), atol=1e-6)
+        assert kernels.cdist(a[:0], b).shape == (0, 9)
+
+        # Gradients w.r.t. inputs and ARD length scales match naive cdist.
+        ls = jnp.linspace(0.5, 2.0, 16)
+        kernel = kernels.Matern(nu=2.5)
+        g_fast = jax.grad(lambda s: jnp.sum(kernel(a, a, length_scale=s)))(ls)
+        def _naive_matern25_sum(s):
+            k = jnp.sqrt(5) * _naive_cdist(a / s, a / s)
+            return jnp.sum((1.0 + k + k**2 / 3.0) * jnp.exp(-k))
+
+        g_ref = jax.grad(_naive_matern25_sum)(ls)
+        assert jnp.isfinite(g_fast).all()
+        assert jnp.allclose(g_fast, g_ref, rtol=1e-5, atol=1e-5)
+
+        g_self_x = jax.grad(lambda z: jnp.sum(kernels.cdist(z, z)))(a)
+        assert jnp.isfinite(g_self_x).all()
+        assert jnp.allclose(
+            g_self_x, jax.grad(lambda z: jnp.sum(_naive_cdist(z, z)))(a), atol=1e-5
+        )
+
+    def test_large_offset_centering_preserves_accuracy_in_float32(self):
+        with jax.experimental.disable_x64():
+            k1, k2 = jax.random.split(jax.random.PRNGKey(1))
+            offset = 1e4
+            a = offset + jax.random.uniform(k1, (8, 12), dtype=jnp.float32)
+            b = offset + jax.random.uniform(k2, (6, 12), dtype=jnp.float32)
+            assert jnp.allclose(kernels.cdist(a, b), _naive_cdist(a, b), atol=1e-4)
+            assert jnp.all(jnp.diag(kernels.cdist(a, a)) == 0.0)
+
+    def test_high_dimensional_self_kernel_and_grad(self):
+        # 6392D (MuJoCo Humanoid dimension): must run cleanly without (N, N, D).
+        a = jax.random.uniform(jax.random.PRNGKey(2), (32, 6392))
+        ls = jnp.ones(6392)
+        kernel = kernels.Matern(nu=2.5)
+        K = kernel(a, a, length_scale=ls)
+        assert K.shape == (32, 32)
+        assert jnp.all(jnp.diag(K) == 1.0)
+        g = jax.grad(lambda s: jnp.sum(kernel(a, a, length_scale=s)))(ls)
+        assert g.shape == (6392,)
+        assert jnp.isfinite(g).all()

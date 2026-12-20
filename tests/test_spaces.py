@@ -124,3 +124,34 @@ def test_linear_space_lower_upper_bound():
     space = sp.LinearSpace(2.0, 8.0)
     assert space.lower_bound == 2.0
     assert space.upper_bound == 8.0
+
+
+class TestUnitMapping:
+    @pytest.mark.parametrize(
+        "space, values",
+        [
+            (sp.LinearSpace(-5.0, 10.0), [-5.0, 0.0, 2.5, 10.0]),
+            (sp.LogSpace(1e-5, 1e-1), [1e-5, 3e-4, 1e-1]),
+            (sp.QLinearSpace(1, 16), [1, 7, 16]),
+            (sp.QLogSpace(1, 1024), [1, 32, 1024]),
+            (sp.DiscreteSpace((1, 2, 4, 8)), [1, 2, 4, 8]),
+        ],
+    )
+    def test_round_trip_and_range(self, space, values):
+        values = jnp.array(values)
+        unit = space.to_unit(values)
+        assert jnp.all((unit >= 0.0) & (unit <= 1.0))
+        assert jnp.allclose(unit[0], 0.0) and jnp.allclose(unit[-1], 1.0, atol=1e-6)
+        assert jnp.allclose(space.transform(space.from_unit(unit)), values, rtol=1e-5)
+
+    def test_log_space_is_affine_in_log(self):
+        space = sp.LogSpace(1e-4, 1.0)
+        # The unit midpoint is the geometric mean, not the arithmetic one.
+        assert jnp.allclose(space.from_unit(0.5), 1e-2, rtol=1e-5)
+        assert jnp.allclose(space.to_unit(1e-3), 0.25, atol=1e-6)
+
+    def test_single_value_discrete_space(self):
+        space = sp.DiscreteSpace((3.0,))
+        unit = space.to_unit(jnp.array([3.0]))
+        assert jnp.isfinite(unit).all()
+        assert jnp.allclose(space.transform(space.from_unit(unit)), 3.0)

@@ -1,9 +1,11 @@
 Kernels
 =======
 
-Bayesian search uses a Matérn kernel with ``nu=0.5`` by default. RBF and Matérn
-kernels accept scalar initial length scales; Bayesian search maintains and tunes
-per-dimension ARD length scales in optimizer state.
+Bayesian search uses a Matérn kernel with ``nu=2.5`` by default. Both kernels
+are ARD: they accept a scalar or per-dimension length scale. Bayesian search
+maintains and tunes per-dimension length scales in optimizer state, in
+unit-cube coordinates. A length scale passed to the kernel is the initial
+value; when omitted, the search starts at the mode of its length-scale prior.
 
 .. code-block:: python
 
@@ -12,10 +14,10 @@ per-dimension ARD length scales in optimizer state.
    state, optimizer = BayesianSearch.init(
        space,
        n_max=80,
-       kernel=Matern(length_scale=1.0, nu=1.5),
+       kernel=Matern(nu=1.5),
    )
 
-   rbf = RBF(length_scale=0.5)
+   rbf = RBF(length_scale=0.5)  # initial scale: half the width of each dimension
 
 The supported Matérn smoothness values are ``0.5``, ``1.5``, ``2.5``, and
 ``float("inf")``. The infinite-smoothness case is equivalent to RBF.

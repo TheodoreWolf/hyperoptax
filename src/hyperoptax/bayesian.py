@@ -1,5 +1,7 @@
 import dataclasses
 import functools
+import math
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -9,7 +11,29 @@ from hyperoptax import acquisition as acq
 from hyperoptax import base, kernels, utils
 from hyperoptax import spaces as sp
 
-MASK_VARIANCE = 1e12  # large diagonal added to masked rows to isolate them from GP fit
+# Hyperparameter floors and default priors follow BoTorch's SingleTaskGP
+# (Hvarfner et al. 2024, "Vanilla Bayesian Optimization Performs Great in High
+# Dimensions"). They assume unit-cube inputs and standardized outputs.
+MIN_LENGTH_SCALE = 2.5e-2
+MIN_NOISE = 1e-4
+MIN_STD = 1e-8  # below this the outputs are treated as constant (no rescaling)
+
+
+@dataclasses.dataclass(frozen=True)
+class LogNormalPrior:
+    """Log-normal prior on a positive GP hyperparameter (for MAP fitting)."""
+
+    loc: float
+    scale: float
+
+    def log_prob(self, x: jax.Array) -> jax.Array:
+        """Log density at ``x``, up to an additive constant."""
+        log_x = jnp.log(x)
+        return -log_x - (log_x - self.loc) ** 2 / (2 * self.scale**2)
+
+    @property
+    def mode(self) -> float:
+        return math.exp(self.loc - self.scale**2)
 
 
 @jax.tree_util.register_dataclass
@@ -22,89 +46,146 @@ class BayesianSearchState(base.OptimizerState):
     entries have been written.
 
     Attributes:
-        X: Observation inputs, shape ``(n_max, n_params)``, zero-padded.
+        X: Observation inputs in the user's coordinates, shape
+            ``(n_max, n_params)``, zero-padded.
         y: Observed results, shape ``(n_max,)``, zero-padded, stored as raw
             (un-negated) values regardless of ``maximize``.
         mask: Boolean validity mask, shape ``(n_max,)``; ``True`` for slots
             that contain real observations.
         log_length_scale: Per-dimension ARD length scales in log space,
-            shape ``(n_params,)``. Tuned by Adam each iteration.
+            shape ``(n_params,)``, in unit-cube coordinates. Tuned by L-BFGS
+            each iteration.
+        log_noise: Observation-noise variance in log space (standardized
+            output units), shape ``()``. Tuned alongside the length scales.
+        sobol_shift: Digital shift of the Sobol initial design, shape
+            ``(n_params,)``. Fixed at init so warmup calls share one design.
     """
 
     X: jax.Array  # (n_max, n_params) padded with zeros
     y: jax.Array  # (n_max,) padded with zeros — raw (un-negated) results
     mask: jax.Array  # (n_max,) bool, True for valid entries
     log_length_scale: jax.Array  # (n_params,) per-dimension ARD length scales
+    log_noise: jax.Array  # () observation-noise variance
+    sobol_shift: jax.Array  # (n_params,) uint32 shift of the initial design
 
 
 @dataclasses.dataclass(eq=False)
 class BayesianSearch(base.Optimizer):
     """Bayesian optimisation with a Gaussian Process surrogate.
 
-    Uses a GP (Matérn 0.5 kernel by default) to model the objective and
+    Uses a GP (ARD Matérn 5/2 kernel by default) to model the objective and
     selects the next batch of candidates by maximising an acquisition function
-    (PI by default). ARD length scales are tuned with Adam each iteration.
-    Parallel batches are generated via the Kriging Believer hallucination
-    strategy.
+    (EI by default). Parallel batches are generated via the Kriging Believer
+    hallucination strategy.
+
+    The GP is fitted in model space: inputs are mapped to the unit cube
+    (log-scaled for log spaces) and outputs are standardized at every fit.
+    ARD length scales and a homoskedastic noise variance are tuned with L-BFGS
+    each iteration by MAP when priors are set (the :meth:`init` default) and
+    by maximum likelihood otherwise. The first ``n_warmup`` evaluations follow
+    a randomised Sobol design.
+
+    The GP uses JAX's default float precision; enable ``jax_enable_x64`` for
+    float64. Proposed float parameters are always returned as float32.
 
     Attributes:
         jitter: Small diagonal added to the kernel matrix for numerical
-            stability (default ``1e-6``).
+            stability (default ``1e-6``). Separate from the learned noise.
         kernel: Kernel function (default :class:`~hyperoptax.kernels.Matern`
-            with ``nu=0.5``).
+            with ``nu=2.5``). An explicit ``length_scale`` is the initial
+            value, in unit-cube coordinates.
         acquisition: Acquisition function (default
-            :class:`~hyperoptax.acquisition.PI` with ``xi=0.01``).
-        n_candidates: Number of random candidates sampled per iteration for
-            the discrete pre-selection step (default ``1000``).
-        n_restarts: Number of L-BFGS restarts seeded from the top candidates
-            (default ``2``).
-        n_lbfgs_steps: Gradient steps per L-BFGS restart (default ``10``).
-        lbfgs_memory_size: Length of the L-BFGS history buffer used to
-            approximate the inverse Hessian (default ``10``). Larger values
-            give a more accurate Newton direction per step at the cost of
-            more memory traffic on the history buffer.
-        n_hparam_steps: Adam steps used to tune ``log_length_scale`` each
-            iteration (default ``20``). Set to ``0`` to disable.
-        n_warmup: Number of pure-random iterations before the GP is used
+            :class:`~hyperoptax.acquisition.EI` with ``xi=0.01``, in
+            standardized output units).
+        n_candidates: Number of Sobol candidates screened before gradient
+            refinement (default ``1024``).
+        n_restarts: Number of gradient-refinement restarts seeded from top
+            candidates (default ``2``).
+        n_lbfgs_steps: Gradient steps per acquisition-refinement restart
+            (default ``10``).
+        lbfgs_memory_size: History length for L-BFGS hyperparameter fitting
+            (default ``10``).
+        n_hparam_steps: L-BFGS steps used to tune length scales and noise each
+            iteration (default ``20``). Set to ``0`` to freeze both.
+        n_warmup: Number of Sobol-design evaluations before the GP is used
             (default ``1``).
         maximize: Set ``False`` to minimise the objective (default ``True``).
         n_parallel: Number of parallel candidates per iteration (default ``4``).
         hallucination: Hallucination strategy for Kriging Believer parallel
             selection (default :class:`~hyperoptax.acquisition.SampleHallucination`).
+        acq_learning_rate: Initial learning rate for box-projected cosine-decayed
+            Adam acquisition refinement in unit-cube coordinates (default ``0.05``).
+        length_scale_prior: Prior on each length scale; ``None`` disables it.
+            :meth:`init` defaults to BoTorch's dimension-scaled
+            ``LogNormal(sqrt(2) + log(d) / 2, sqrt(3))``.
+        noise_prior: Prior on the noise variance; ``None`` disables it.
+            :meth:`init` defaults to BoTorch's ``LogNormal(-4, 1)``.
     """
 
     jitter: float = 1e-6
     kernel: kernels.BaseKernel = dataclasses.field(
-        default_factory=lambda: kernels.Matern(length_scale=1.0, nu=2.5)
+        default_factory=lambda: kernels.Matern(nu=2.5)
     )
     acquisition: acq.BaseAcquisition = dataclasses.field(
         default_factory=lambda: acq.EI(xi=0.01)
     )
-    n_candidates: int = 1000  # random candidates sampled for continuous spaces
-    n_restarts: int = 2  # number of L-BFGS restarts (seeded from top candidates)
-    n_lbfgs_steps: int = 10  # gradient steps per restart
-    lbfgs_memory_size: int = 10  # L-BFGS history length (inverse-Hessian approx)
-    n_hparam_steps: int = 20  # Adam steps to tune log_length_scale each iteration
-    n_warmup: int = 1  # pure-random evaluations before GP kicks in
-    maximize: bool = True  # set False to minimize the objective
+    n_candidates: int = 1024
+    n_restarts: int = 2
+    n_lbfgs_steps: int = 10
+    lbfgs_memory_size: int = 10
+    n_hparam_steps: int = 20
+    n_warmup: int = 1
+    maximize: bool = True
     n_parallel: int = 4
     hallucination: acq.BaseHallucination = dataclasses.field(
         default_factory=acq.SampleHallucination
     )
-    adam_learning_rate: float = 0.1
+    acq_learning_rate: float = 0.05
+    length_scale_prior: LogNormalPrior | None = None
+    noise_prior: LogNormalPrior | None = None
 
     @classmethod
-    def init(cls, space, n_max=200, **kwargs):
-        # Create the optimizer first so we can read kernel.length_scale for init.
-        optimizer = cls(**kwargs)
+    def init(cls, space, n_max=200, key=None, **kwargs):
+        """Create the initial state and optimizer.
+
+        Args:
+            space: Pytree of :class:`~hyperoptax.spaces.Space` leaves.
+            n_max: Capacity of the observation buffers.
+            key: PRNG key that randomises the Sobol initial design. Pass a
+                different key per seed; defaults to ``PRNGKey(0)``.
+            **kwargs: :class:`BayesianSearch` fields. Unless given, the priors
+                default to BoTorch's (pass ``None`` for maximum likelihood).
+        """
         leaves = jax.tree.leaves(space, is_leaf=lambda x: isinstance(x, sp.Space))
+        d = len(leaves)
+        kwargs.setdefault(
+            "length_scale_prior",
+            LogNormalPrior(math.sqrt(2) + 0.5 * math.log(d), math.sqrt(3)),
+        )
+        kwargs.setdefault("noise_prior", LogNormalPrior(-4.0, 1.0))
+        optimizer = cls(**kwargs)
+        if not jax.config.jax_enable_x64:
+            warnings.warn(
+                "BayesianSearch is fitting its GP in float32. For float64, call "
+                "jax.config.update('jax_enable_x64', True) before creating arrays.",
+                stacklevel=2,
+            )
+        # An explicit kernel length scale wins; otherwise start at the prior mode.
+        length_scale = optimizer.kernel.length_scale
+        if length_scale is None:
+            prior = optimizer.length_scale_prior
+            length_scale = 1.0 if prior is None else prior.mode
+        prior = optimizer.noise_prior
+        noise = MIN_NOISE if prior is None else prior.mode
         state = BayesianSearchState(
             space=space,
-            X=jnp.zeros((n_max, len(leaves))),
+            X=jnp.zeros((n_max, d)),
             y=jnp.zeros(n_max),
             mask=jnp.zeros(n_max, dtype=bool),
-            log_length_scale=jnp.log(
-                jnp.ones(len(leaves)) * float(optimizer.kernel.length_scale)
+            log_length_scale=jnp.full(d, math.log(float(length_scale))),
+            log_noise=jnp.asarray(math.log(noise)),
+            sobol_shift=utils.sobol_shift(
+                jax.random.PRNGKey(0) if key is None else key, d
             ),
         )
         return state, optimizer
@@ -117,8 +198,7 @@ class BayesianSearch(base.Optimizer):
         """Return the best observed raw result (max if maximize, min if minimize)."""
         if self.maximize:
             return jnp.max(state.y, where=state.mask, initial=-jnp.inf)
-        else:
-            return jnp.min(state.y, where=state.mask, initial=jnp.inf)
+        return jnp.min(state.y, where=state.mask, initial=jnp.inf)
 
     def best_params(self, state: BayesianSearchState):
         """Return the parameter pytree that achieved the best observed result."""
@@ -130,7 +210,6 @@ class BayesianSearch(base.Optimizer):
         _, treedef = jax.tree.flatten(
             state.space, is_leaf=lambda x: isinstance(x, sp.Space)
         )
-        # Return scalar leaves (shape ()) — one value per parameter.
         return treedef.unflatten([x_best[i] for i in range(treedef.num_leaves)])
 
     # ------------------------------------------------------------------
@@ -138,140 +217,208 @@ class BayesianSearch(base.Optimizer):
     # ------------------------------------------------------------------
 
     def _space_bounds(self, space):
-        """Returns (lowers, uppers) arrays of shape (n_params,)."""
+        """Return ``(lowers, uppers)`` arrays of shape ``(n_params,)``."""
         leaves = jax.tree.leaves(space, is_leaf=lambda x: isinstance(x, sp.Space))
         lowers = jnp.array([leaf.lower_bound for leaf in leaves])
         uppers = jnp.array([leaf.upper_bound for leaf in leaves])
         return lowers, uppers
+
+    def _to_unit(self, space, X):
+        """Map raw-coordinate rows ``(n, n_params)`` to the unit cube."""
+        leaves = jax.tree.leaves(space, is_leaf=lambda x: isinstance(x, sp.Space))
+        return jnp.stack(
+            [leaf.to_unit(X[:, i]) for i, leaf in enumerate(leaves)], axis=-1
+        )
+
+    def _model_data(self, state: BayesianSearchState):
+        """Observations in model space.
+
+        Returns ``(X_unit, y_std, mu, sigma)``: unit-cube inputs, and outputs in
+        'higher is better' orientation standardized by ``(y - mu) / sigma``.
+        Padded rows hold a valid dummy point and a zero target.
+        """
+        mask = state.mask
+        lowers, _ = self._space_bounds(state.space)
+        # Padded rows are zeros, which log spaces cannot map; use a valid point.
+        X_unit = self._to_unit(state.space, jnp.where(mask[:, None], state.X, lowers))
+        y = self._effective_y(state)
+        n = mask.sum()
+        mu = jnp.sum(jnp.where(mask, y, 0.0)) / jnp.maximum(n, 1)
+        var = jnp.sum(jnp.where(mask, (y - mu) ** 2, 0.0)) / jnp.maximum(n - 1, 1)
+        is_spread = var > MIN_STD**2
+        sigma = jnp.where(is_spread, jnp.sqrt(jnp.where(is_spread, var, 1.0)), 1.0)
+        return X_unit, jnp.where(mask, (y - mu) / sigma, 0.0), mu, sigma
 
     # ------------------------------------------------------------------
     # GP helpers
     # ------------------------------------------------------------------
 
     def _effective_y(self, state: BayesianSearchState) -> jax.Array:
-        """y in 'higher is better' orientation for GP fitting."""
+        """Return ``y`` in 'higher is better' orientation for GP fitting."""
         return state.y if self.maximize else -state.y
 
-    def _gp_fit(self, X, y, mask, length_scale):
-        """Fit the GP: return (L, alpha, ymean) for use in predictions."""
-        ymean = jnp.mean(y, where=mask)
-        y_centered = (y - ymean) * mask
-        K = self.kernel(X, X, length_scale=length_scale)
-        M = jnp.outer(mask.astype(float), mask.astype(float))
-        K = K * M + self.jitter * jnp.eye(X.shape[0])
-        K += jnp.diag((1.0 - mask.astype(float)) * MASK_VARIANCE)
-        L = jnp.linalg.cholesky(K)
-        alpha = jax.scipy.linalg.cho_solve((L, True), y_centered)
-        return L, alpha, ymean
-
-    def _gp_predict(self, X_test, L, alpha, ymean, X_train, length_scale):
-        """GP posterior mean and std at X_test given a fitted GP."""
-        K_star = self.kernel(X_test, X_train, length_scale=length_scale)  # (m, n)
-        mean = K_star @ alpha + ymean
-        v = jax.scipy.linalg.cho_solve((L, True), K_star.T)  # (n, m)
-        var = jnp.clip(1.0 - jnp.sum(K_star * v.T, axis=1), 0.0)
-        return mean, jnp.sqrt(var)
-
-    def get_gp_posterior(self, X, y, mask, X_test, length_scale):
-        """Convenience: fit + predict in one call."""
-        L, alpha, ymean = self._gp_fit(X, y, mask, length_scale)
-        return self._gp_predict(X_test, L, alpha, ymean, X, length_scale)
-
-    def _tune_hparams(self, state: BayesianSearchState) -> jax.Array:
-        """Adam loop on log_length_scale via marginal-likelihood minimisation."""
-        X = state.X
-        y = self._effective_y(state)
-        mask = state.mask
-
-        def neg_log_ml(log_ls):
-            ls = jnp.exp(log_ls)
-            L, alpha, ymean = self._gp_fit(X, y, mask, ls)
-            y_c = (y - ymean) * mask
-            return 0.5 * y_c @ alpha + jnp.sum(jnp.log(jnp.diag(L)))
-
-        adam = optax.adam(self.adam_learning_rate)
-        opt_state = adam.init(state.log_length_scale)
-
-        def step(carry, _):
-            log_ls, opt_state = carry
-            grad = jax.grad(neg_log_ml)(log_ls)
-            updates, new_opt_state = adam.update(grad, opt_state)
-            return (optax.apply_updates(log_ls, updates), new_opt_state), None
-
-        (log_ls, _), _ = jax.lax.scan(
-            step, (state.log_length_scale, opt_state), None, length=self.n_hparam_steps
+    def _fit_surrogate(self, X, y, mask, length_scale, noise=0.0) -> utils.Surrogate:
+        """Fit a GP surrogate with our kernel and jitter."""
+        return utils.Surrogate.fit(
+            X, y, mask, self.kernel, length_scale, noise=noise, jitter=self.jitter
         )
-        return log_ls
+
+    def get_gp_posterior(self, X, y, mask, X_test, length_scale, noise=0.0):
+        """Convenience: fit + predict in one call, on the arrays as given."""
+        return self._fit_surrogate(X, y, mask, length_scale, noise).predict(X_test)
+
+    def predict(self, state: BayesianSearchState, X: jax.Array):
+        """Posterior mean and std of the objective at ``X``.
+
+        Args:
+            state: Current :class:`BayesianSearchState`.
+            X: Points in the user's coordinates, shape ``(m, n_params)``.
+
+        Returns:
+            ``(mean, std)``, each of shape ``(m,)``, in the objective's
+            original units. ``std`` is the uncertainty of the noise-free
+            function, so it excludes the observation noise.
+        """
+        X_unit, y, mu, sigma = self._model_data(state)
+        gp = self._fit_surrogate(
+            X_unit,
+            y,
+            state.mask,
+            jnp.exp(state.log_length_scale),
+            jnp.exp(state.log_noise),
+        )
+        mean, std = gp.predict(self._to_unit(state.space, jnp.atleast_2d(X)))
+        mean = mean * sigma + mu
+        return (mean if self.maximize else -mean), std * sigma
+
+    def _tune_hparams(self, state: BayesianSearchState):
+        """Tune ``(log_length_scale, log_noise)`` by floor-projected L-BFGS."""
+        X, y, _, _ = self._model_data(state)
+        mask = state.mask
+        floors = (math.log(MIN_LENGTH_SCALE), math.log(MIN_NOISE))
+
+        def neg_log_posterior(params):
+            ls = jnp.exp(jnp.maximum(params[0], floors[0]))
+            noise = jnp.exp(jnp.maximum(params[1], floors[1]))
+            gp = self._fit_surrogate(X, y, mask, ls, noise)
+            loss = gp.neg_log_marginal_likelihood()
+            if self.length_scale_prior is not None:
+                loss -= jnp.sum(self.length_scale_prior.log_prob(ls))
+            if self.noise_prior is not None:
+                loss -= self.noise_prior.log_prob(noise)
+            return loss
+
+        p0 = (state.log_length_scale, state.log_noise)
+        solver = optax.lbfgs(memory_size=self.lbfgs_memory_size)
+        v0 = neg_log_posterior(p0)
+
+        def lbfgs_step(carry, _):
+            p, s, best_p, best_v = carry
+            val, grad = jax.value_and_grad(neg_log_posterior)(p)
+            grad_proj = tuple(
+                jnp.where((pi <= fl) & (gi > 0.0), 0.0, gi)
+                for pi, gi, fl in zip(p, grad, floors)
+            )
+            u, ns = solver.update(
+                grad_proj, s, p, value=val, grad=grad_proj, value_fn=neg_log_posterior
+            )
+            p_cand = tuple(
+                jnp.maximum(pi + ui, fl) for pi, ui, fl in zip(p, u, floors)
+            )
+            finite = jnp.all(jnp.isfinite(p_cand[0])) & jnp.isfinite(p_cand[1])
+            p_next = tuple(
+                jnp.where(finite, pc, pb) for pc, pb in zip(p_cand, best_p)
+            )
+            v_next = neg_log_posterior(p_next)
+            improved = jnp.isfinite(v_next) & (v_next < best_v)
+            best_p = tuple(
+                jnp.where(improved, pn, pb) for pn, pb in zip(p_next, best_p)
+            )
+            best_v = jnp.where(improved, v_next, best_v)
+            return (p_next, ns, best_p, best_v), None
+
+        (_, _, best_p, _), _ = jax.lax.scan(
+            lbfgs_step,
+            (p0, solver.init(p0), p0, v0),
+            None,
+            length=self.n_hparam_steps,
+        )
+        return best_p
 
     # ------------------------------------------------------------------
     # Parameter selection
     # ------------------------------------------------------------------
 
-    def _random_select(self, state, key, X_cands):
-        """Randomly pick n_parallel candidates (used during warmup)."""
-        idxs = jax.random.choice(
-            key, self.n_candidates, (self.n_parallel,), replace=False
+    def _warmup_select(self, state):
+        """Next ``n_parallel`` rows of the Sobol initial design (unit cube)."""
+        design = utils.sobol(
+            self.n_warmup + self.n_parallel, state.X.shape[1], state.sobol_shift
         )
-        return X_cands[idxs]  # (n_parallel, n_params)
+        return design[state.mask.sum() + jnp.arange(self.n_parallel)]
 
-    def _maximize_acquisition(
-        self, L, alpha, ymean, X_train, X_cands, y_max, lowers, uppers, length_scale
-    ):
-        """Multi-start L-BFGS argmax of the acquisition function on a fitted GP."""
-        n_lbfgs_restarts = min(self.n_restarts, self.n_candidates)
-        solver = optax.lbfgs(memory_size=self.lbfgs_memory_size)
-
-        mean_cands, std_cands = self._gp_predict(
-            X_cands, L, alpha, ymean, X_train, length_scale
+    def _refine_box(self, neg_acq, X_seeds):
+        """Refine seed points in ``[0, 1]^D`` via box-projected cosine-decayed Adam."""
+        sched = optax.cosine_decay_schedule(
+            self.acq_learning_rate, max(self.n_lbfgs_steps, 1), alpha=0.02
         )
-        acq_vals = self.acquisition(mean_cands, std_cands)
-        X_best_idxs = jnp.argsort(acq_vals)[-n_lbfgs_restarts:]
-        X_best = X_cands[X_best_idxs]  # (n_lbfgs_restarts, n_params)
+        solver = optax.adam(sched)
 
-        def neg_acq(x):
-            K_star = self.kernel(x[None], X_train, length_scale=length_scale)
-            mean = K_star @ alpha + ymean
-            v = jax.scipy.linalg.cho_solve((L, True), K_star.T)
-            std = jnp.sqrt(jnp.clip(1.0 - jnp.sum(K_star * v.T, axis=1), 0.0))
-            return -self.acquisition(mean, std, y_max=y_max)[0]
-
-        def lbfgs_step(carry, _):
+        def adam_step(carry, _):
             x, s = carry
-            val, grad = jax.value_and_grad(neg_acq)(x)
-            updates, new_s = solver.update(
-                grad, s, x, value=val, grad=grad, value_fn=neg_acq
-            )
-            return (
-                jnp.clip(optax.apply_updates(x, updates), lowers, uppers),
-                new_s,
-            ), None
+            grad = jax.grad(neg_acq)(x)
+            updates, new_s = solver.update(grad, s, x)
+            return (jnp.clip(optax.apply_updates(x, updates), 0.0, 1.0), new_s), None
 
         def refine(x0):
             (x_refined, _), _ = jax.lax.scan(
-                lbfgs_step,
-                (x0, solver.init(x0)),
-                None,
-                length=self.n_lbfgs_steps,
+                adam_step, (x0, solver.init(x0)), None, length=self.n_lbfgs_steps
             )
             return x_refined
 
-        X_refined = jax.vmap(refine)(X_best)  # (n_seeds, n_params)
-        means, stds = self._gp_predict(
-            X_refined, L, alpha, ymean, X_train, length_scale
-        )
-        vals = self.acquisition(means, stds, y_max=y_max)
-        return X_refined[jnp.argmax(vals)]
+        return jax.vmap(refine)(X_seeds)
 
-    def _gp_select(self, state, key, X_cands, lowers, uppers, length_scale):
-        """Kriging Believer: sequential L-BFGS with GP hallucination."""
-        eff_y = self._effective_y(state)
-        n_params = state.X.shape[1]
-        n_max = state.X.shape[0]
+    def _maximize_acquisition(self, gp: utils.Surrogate, X_cands: jax.Array):
+        """Multi-start argmax of ``self.acquisition`` on ``gp`` in ``[0, 1]^D``."""
+
+        def score(X):
+            mean, std = gp.predict(X)
+            return self.acquisition(mean, std, y_max=gp.y_max)
+
+        cand_vals = score(X_cands)
+        valid_cands = jnp.all(jnp.isfinite(X_cands), axis=-1) & jnp.isfinite(cand_vals)
+        safe_cand_vals = jnp.where(valid_cands, cand_vals, -jnp.inf)
+        n_restarts = min(self.n_restarts, X_cands.shape[0])
+        seed_idxs = jnp.argsort(safe_cand_vals)[-n_restarts:]
+        X_seeds = X_cands[seed_idxs]
+
+        X_refined = self._refine_box(lambda x: -score(x[None])[0], X_seeds)
+        pool = jnp.concatenate([X_seeds, X_refined], axis=0)
+        finite_pts = jnp.all(jnp.isfinite(pool), axis=-1)
+        safe_pool = jnp.where(finite_pts[:, None], pool, 0.0)
+        vals = score(safe_pool)
+        valid = finite_pts & jnp.isfinite(vals)
+        best = safe_pool[jnp.argmax(jnp.where(valid, vals, -jnp.inf))]
+        return jnp.where(jnp.any(valid), best, jnp.full_like(best, jnp.nan))
+
+    def _gp_select(self, state, key):
+        """Select ``n_parallel`` unit-cube points via Kriging Believer hallucination."""
+        X_unit, y_std, _, _ = self._model_data(state)
+        length_scale = jnp.exp(state.log_length_scale)
+        noise = jnp.exp(state.log_noise)
+        n_max, n_params = state.X.shape
+
+        key_cand, key_sel = jax.random.split(key)
+        X_cands = utils.sobol(
+            self.n_candidates, n_params, utils.sobol_shift(key_cand, n_params)
+        ).astype(X_unit.dtype)
 
         X_ext = jnp.concatenate(
-            [state.X, jnp.zeros((self.n_parallel, n_params))], axis=0
+            [X_unit, jnp.zeros((self.n_parallel, n_params), dtype=X_unit.dtype)],
+            axis=0,
         )
-        y_ext = jnp.concatenate([eff_y, jnp.zeros(self.n_parallel)], axis=0)
+        y_ext = jnp.concatenate(
+            [y_std, jnp.zeros(self.n_parallel, dtype=y_std.dtype)], axis=0
+        )
         mask_ext = jnp.concatenate(
             [state.mask, jnp.zeros(self.n_parallel, dtype=bool)], axis=0
         )
@@ -280,17 +427,11 @@ class BayesianSearch(base.Optimizer):
             X_ext, y_ext, mask_ext, key = carry
             key, key_liar = jax.random.split(key)
 
-            L, alpha, ymean = self._gp_fit(X_ext, y_ext, mask_ext, length_scale)
-            y_max = jnp.max(y_ext, where=mask_ext, initial=-jnp.inf)
+            gp = self._fit_surrogate(X_ext, y_ext, mask_ext, length_scale, noise)
+            best_x = self._maximize_acquisition(gp, X_cands)
 
-            best_x = self._maximize_acquisition(
-                L, alpha, ymean, X_ext, X_cands, y_max, lowers, uppers, length_scale
-            )
-
-            mean_i, std_i = self._gp_predict(
-                best_x[None], L, alpha, ymean, X_ext, length_scale
-            )
-            y_liar = self.hallucination(mean_i, std_i, key_liar, y_max)
+            mean_i, std_i = gp.predict(best_x[None])
+            y_liar = self.hallucination(mean_i, std_i, key_liar, gp.y_max)
             X_ext = X_ext.at[n_max + i].set(best_x)
             y_ext = y_ext.at[n_max + i].set(y_liar)
             mask_ext = mask_ext.at[n_max + i].set(True)
@@ -298,7 +439,7 @@ class BayesianSearch(base.Optimizer):
 
         _, xs_raw = jax.lax.scan(
             hallucinate_step,
-            (X_ext, y_ext, mask_ext, key),
+            (X_ext, y_ext, mask_ext, key_sel),
             jnp.arange(self.n_parallel),
         )
         return xs_raw  # (n_parallel, n_params)
@@ -306,43 +447,36 @@ class BayesianSearch(base.Optimizer):
     def get_next_params(self, state, key, params=None, results=None):
         """Select the next batch of ``n_parallel`` candidates.
 
-        During the first ``n_warmup`` iterations, candidates are chosen
-        uniformly at random. Afterwards, the GP posterior is used to maximise
-        the acquisition function via L-BFGS with Kriging Believer hallucination
-        for the parallel slots.
+        Until ``n_warmup`` observations exist, candidates follow the Sobol
+        initial design. Afterwards, the GP posterior is used to maximise the
+        acquisition function via multi-start box-constrained refinement.
         """
-        key_sample, key_rest = jax.random.split(key)
         leaves = jax.tree.leaves(state.space, is_leaf=lambda x: isinstance(x, sp.Space))
         _, treedef = jax.tree.flatten(
             state.space, is_leaf=lambda x: isinstance(x, sp.Space)
         )
-        lowers, uppers = self._space_bounds(state.space)
-        length_scale = jnp.exp(state.log_length_scale)
 
-        X_cands = utils.sample_space_array(
-            state.space, key_sample, self.n_candidates
-        ).astype(jnp.float32)
-
-        # Use lax.cond so this is JAX-traceable (required for lax.scan / vmap)
-        xs_raw = jax.lax.cond(
+        xs_unit = jax.lax.cond(
             state.mask.sum() < self.n_warmup,
-            lambda k: self._random_select(state, k, X_cands),
-            lambda k: self._gp_select(state, k, X_cands, lowers, uppers, length_scale),
-            key_rest,
+            lambda k: self._warmup_select(state),
+            lambda k: self._gp_select(state, k),
+            key,
         )
 
-        # Apply per-leaf transforms (rounds QLinearSpace/QLogSpace to integers, etc.)
-        # Transforms are element-wise, so vectorise the n_parallel axis.
-        # TODO: transform is a bit overloaded - maybe move to a separate method?
+        columns = [
+            leaf.transform(leaf.from_unit(xs_unit[:, i]))
+            for i, leaf in enumerate(leaves)
+        ]
+        # The GP may run in float64; the objective always receives float32.
         xs_out = jnp.stack(
-            [leaf.transform(xs_raw[:, i]) for i, leaf in enumerate(leaves)],
+            [
+                x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x
+                for x in columns
+            ],
             axis=-1,
         )  # (n_parallel, n_params)
 
-        batch_params = treedef.unflatten(
-            [xs_out[:, i] for i in range(treedef.num_leaves)]
-        )
-        return batch_params
+        return treedef.unflatten([xs_out[:, i] for i in range(treedef.num_leaves)])
 
     def _write_observation_batch(self, state, x_new, results, n):
         """Write n_parallel observations to the padded state buffers starting at slot n.
@@ -375,11 +509,11 @@ class BayesianSearch(base.Optimizer):
 
     @functools.partial(jax.jit, static_argnums=(0,))
     def update_state(self, state, key, results, params):
-        """Record new observations and update ARD length scales.
+        """Record new observations and update the GP hyperparameters.
 
         Writes the batch of results into the fixed-size state buffers and,
-        if ``n_hparam_steps > 0``, runs a short Adam loop to tune
-        ``log_length_scale`` via marginal-likelihood maximisation.
+        if ``n_hparam_steps > 0``, runs L-BFGS to tune ``log_length_scale``
+        and ``log_noise``.
 
         Args:
             state: Current :class:`BayesianSearchState`.
@@ -390,24 +524,25 @@ class BayesianSearch(base.Optimizer):
                 :meth:`get_next_params` (each leaf shape ``(n_parallel,)``), or
                 a raw ``(n_parallel, n_params)`` flat array.
         """
-        results = jnp.atleast_1d(jnp.squeeze(results))
+        results = jnp.atleast_1d(jnp.squeeze(results)).astype(state.y.dtype)
         n_parallel = results.shape[0]  # static Python int
         if isinstance(params, jax.Array):
             x_new = jnp.atleast_2d(params)
         else:
             x_new = jnp.stack(jax.tree.leaves(params), axis=-1)
+        x_new = x_new.astype(state.X.dtype)
         n = state.mask.sum()  # dynamic JAX scalar
 
         state = self._write_observation_batch(state, x_new, results, n)
 
         if self.n_hparam_steps > 0:
-            log_ls = jax.lax.cond(
+            log_ls, log_noise = jax.lax.cond(
                 n + n_parallel >= 2,
                 self._tune_hparams,
-                lambda s: s.log_length_scale,
+                lambda s: (s.log_length_scale, s.log_noise),
                 state,
             )
-            state = state.replace(log_length_scale=log_ls)
+            state = state.replace(log_length_scale=log_ls, log_noise=log_noise)
         return state
 
     def _n_iterations(self, state):
