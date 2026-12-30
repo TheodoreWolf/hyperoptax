@@ -1,3 +1,4 @@
+import functools
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -29,6 +30,14 @@ class Space(ABC):
     def from_unit(self, u) -> jax.Array:
         """Inverse of :meth:`to_unit` (before :meth:`transform` is applied)."""
         raise NotImplementedError
+
+    def from_uniform(self, u) -> jax.Array:
+        """Map a uniform/Sobol coordinate in ``[0, 1]`` to a valid space value."""
+        return self.transform(self.from_unit(u))
+
+    def decode(self, value):
+        """Convert an optimizer value into a host-side user value."""
+        return value
 
 
 @jax.tree_util.register_dataclass
@@ -79,6 +88,11 @@ class DiscreteSpace(Space):
 
     values: tuple = field(metadata=dict(static=True))
 
+    def __post_init__(self):
+        object.__setattr__(self, "values", tuple(self.values))
+        if len(self.values) == 0:
+            raise ValueError("DiscreteSpace requires at least one value.")
+
     @property
     def lower_bound(self) -> float:
         return float(min(self.values))
@@ -106,6 +120,121 @@ class DiscreteSpace(Space):
 
     def from_unit(self, u) -> jax.Array:
         return self.lower_bound + u * (self.upper_bound - self.lower_bound)
+
+    def from_uniform(self, u) -> jax.Array:
+        vals = jnp.array(self.values)
+        k = len(self.values)
+        idx = jnp.clip(jnp.floor(jnp.asarray(u) * k).astype(jnp.int32), 0, k - 1)
+        return vals[idx]
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class CategoricalSpace(Space):
+    """Unordered categorical space over an arbitrary sequence of choices.
+
+    Choices may be any hashable Python objects (strings, callables such as
+    activation functions, enums, numbers, etc.). Optimizers represent
+    candidates as ``jnp.int32`` category indices in ``0 .. len(values) - 1``
+    so they remain compatible with ``jax.jit``, ``jax.vmap``, and
+    ``jax.lax.scan``.
+
+    Use :meth:`apply` to dispatch callable choices inside a traced objective
+    (via ``jax.lax.switch``), or :meth:`decode` / :func:`decode_params` to map
+    indices back to Python values on the host.
+
+    Attributes:
+        values: Tuple of unique candidate choices.
+    """
+
+    values: tuple = field(metadata=dict(static=True))
+
+    def __post_init__(self):
+        object.__setattr__(self, "values", tuple(self.values))
+        if len(self.values) == 0:
+            raise ValueError("CategoricalSpace requires at least one value.")
+        try:
+            unique_count = len(set(self.values))
+        except TypeError as exc:
+            raise TypeError(
+                "CategoricalSpace values must be hashable so the space is a "
+                "valid JAX pytree."
+            ) from exc
+        if unique_count != len(self.values):
+            raise ValueError("CategoricalSpace values must be unique.")
+
+    @property
+    def n_values(self) -> int:
+        return len(self.values)
+
+    @property
+    def lower_bound(self) -> float:
+        return 0.0
+
+    @property
+    def upper_bound(self) -> float:
+        return float(len(self.values) - 1)
+
+    def sample(self, key: jax.random.PRNGKey) -> jax.Array:
+        return jax.random.randint(
+            key, shape=(1,), minval=0, maxval=len(self.values), dtype=jnp.int32
+        )
+
+    def transform(self, value) -> jax.Array:
+        idx = jnp.round(jnp.asarray(value)).astype(jnp.int32)
+        return jnp.clip(idx, 0, len(self.values) - 1)
+
+    def to_unit(self, value) -> jax.Array:
+        span = max(len(self.values) - 1, 1)
+        return jnp.asarray(self.transform(value), dtype=float) / span
+
+    def from_unit(self, u) -> jax.Array:
+        span = max(len(self.values) - 1, 1)
+        return jnp.asarray(u) * span
+
+    def from_uniform(self, u) -> jax.Array:
+        k = len(self.values)
+        return jnp.clip(jnp.floor(jnp.asarray(u) * k).astype(jnp.int32), 0, k - 1)
+
+    def decode(self, value):
+        arr = jnp.asarray(value)
+        if arr.ndim == 0:
+            return self.values[int(arr)]
+        return [self.decode(v) for v in arr]
+
+    def apply(self, index, *args, **kwargs):
+        """Dispatch callable choices with ``jax.lax.switch``.
+
+        All entries in :attr:`values` must be callables accepting ``*args``
+        (and ``**kwargs``) and returning arrays/PyTrees with identical shapes
+        and dtypes. Under ``jax.vmap``, XLA evaluates all branches and selects
+        the active one.
+        """
+        if not all(callable(v) for v in self.values):
+            raise TypeError(
+                "CategoricalSpace.apply requires all values to be callable."
+            )
+        branches = (
+            tuple(functools.partial(fn, **kwargs) for fn in self.values)
+            if kwargs
+            else self.values
+        )
+        return jax.lax.switch(jnp.asarray(index, dtype=jnp.int32), branches, *args)
+
+
+def decode_params(space, params):
+    """Map a parameter pytree from optimizer coordinates to host-side values.
+
+    Replaces :class:`CategoricalSpace` integer indices with their corresponding
+    entries from ``values``; leaves all other spaces unchanged. Works on single
+    configurations as well as batched or stacked parameter histories.
+    """
+    return jax.tree.map(
+        lambda s, v: s.decode(v),
+        space,
+        params,
+        is_leaf=lambda x: isinstance(x, Space),
+    )
 
 
 @jax.tree_util.register_dataclass

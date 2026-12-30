@@ -135,6 +135,7 @@ class TestCdist:
         ls = jnp.linspace(0.5, 2.0, 16)
         kernel = kernels.Matern(nu=2.5)
         g_fast = jax.grad(lambda s: jnp.sum(kernel(a, a, length_scale=s)))(ls)
+
         def _naive_matern25_sum(s):
             k = jnp.sqrt(5) * _naive_cdist(a / s, a / s)
             return jnp.sum((1.0 + k + k**2 / 3.0) * jnp.exp(-k))
@@ -169,3 +170,109 @@ class TestCdist:
         g = jax.grad(lambda s: jnp.sum(kernel(a, a, length_scale=s)))(ls)
         assert g.shape == (6392,)
         assert jnp.isfinite(g).all()
+
+
+class TestCategoricalKernel:
+    def test_exact_values_and_ard(self):
+        kernel = kernels.CategoricalKernel()
+        c1 = jnp.array([[0.0, 1.0], [1.0, 1.0], [2.0, 0.0]])
+        c2 = jnp.array([[0.0, 1.0], [2.0, 1.0]])
+        ls = jnp.array([0.5, 2.0])
+        K = kernel(c1, c2, length_scale=ls)
+        expected = jnp.array(
+            [
+                [1.0, jnp.exp(-1.0 / 0.5)],
+                [jnp.exp(-1.0 / 0.5), jnp.exp(-1.0 / 0.5)],
+                [jnp.exp(-(1.0 / 0.5 + 1.0 / 2.0)), jnp.exp(-1.0 / 2.0)],
+            ]
+        )
+        assert jnp.allclose(K, expected, atol=1e-6)
+        assert jnp.allclose(jnp.diag(kernel(c1, c1, length_scale=ls)), 1.0)
+
+    def test_permutation_invariance_and_psd(self):
+        kernel = kernels.CategoricalKernel()
+        c = jnp.array([[0, 0], [0, 1], [1, 2], [2, 0], [2, 1], [3, 2]], dtype=float)
+        # Arbitrary relabeling of category IDs must leave K completely unchanged.
+        perm0 = jnp.array([2, 3, 0, 1], dtype=float)
+        perm1 = jnp.array([1, 2, 0], dtype=float)
+        c_perm = jnp.stack(
+            [perm0[c[:, 0].astype(int)], perm1[c[:, 1].astype(int)]], axis=-1
+        )
+        ls = jnp.array([0.7, 1.3])
+        K = kernel(c, c, length_scale=ls)
+        K_perm = kernel(c_perm, c_perm, length_scale=ls)
+        assert jnp.allclose(K, K_perm, atol=1e-7)
+        eigs = jnp.linalg.eigvalsh(K)
+        assert jnp.all(eigs > 0.0)
+
+    def test_smooth_length_scale_gradient_and_jit(self):
+        kernel = kernels.CategoricalKernel()
+        c = jnp.array([[0.0, 1.0], [1.0, 0.0], [2.0, 1.0]])
+        ls = jnp.array([0.8, 1.5])
+        K = jax.jit(lambda a, b, s: kernel(a, b, length_scale=s))(c, c, ls)
+        assert K.shape == (3, 3)
+        g = jax.grad(lambda s: jnp.sum(kernel(c, c, length_scale=s)))(ls)
+        assert jnp.isfinite(g).all()
+        # Larger length scale increases off-diagonal correlation.
+        assert jnp.all(g > 0.0)
+
+
+class TestMixedKernel:
+    def _sample_data(self):
+        x = jnp.array(
+            [
+                [0.1, 0.0, 0.8],
+                [0.4, 1.0, 0.2],
+                [0.9, 2.0, 0.5],
+                [0.2, 0.0, 0.9],
+            ]
+        )
+        ls = jnp.array([0.6, 1.2, 0.8])
+        return x, ls
+
+    def test_mix_endpoints_match_additive_and_product(self):
+        x, ls = self._sample_data()
+        cont = kernels.Matern(nu=2.5)
+        cat = kernels.CategoricalKernel()
+        k_cont = cont(x[:, [0, 2]], x[:, [0, 2]], length_scale=ls[jnp.array([0, 2])])
+        k_cat = cat(x[:, [1]], x[:, [1]], length_scale=ls[jnp.array([1])])
+
+        mixed_prod = kernels.MixedKernel(
+            cont_dims=(0, 2), cat_dims=(1,), continuous_kernel=cont, mix=1.0
+        )
+        mixed_add = kernels.MixedKernel(
+            cont_dims=(0, 2), cat_dims=(1,), continuous_kernel=cont, mix=0.0
+        )
+        assert jnp.allclose(
+            mixed_prod(x, x, length_scale=ls), k_cont * k_cat, atol=1e-6
+        )
+        assert jnp.allclose(
+            mixed_add(x, x, length_scale=ls), 0.5 * (k_cont + k_cat), atol=1e-6
+        )
+
+    def test_unit_diagonal_psd_and_gradients(self):
+        x, ls = self._sample_data()
+        mixed = kernels.MixedKernel(cont_dims=(0, 2), cat_dims=(1,), mix=0.5)
+        K = mixed(x, x, length_scale=ls, mix=jnp.array(0.35))
+        assert jnp.allclose(jnp.diag(K), 1.0, atol=1e-6)
+        assert jnp.allclose(K, K.T, atol=1e-6)
+        assert jnp.all(jnp.linalg.eigvalsh(K) > 0.0)
+
+        g_ls = jax.grad(lambda s: jnp.sum(mixed(x, x, length_scale=s)))(ls)
+        g_mix = jax.grad(lambda m: jnp.sum(mixed(x, x, length_scale=ls, mix=m)))(
+            jnp.array(0.5)
+        )
+        g_x = jax.grad(lambda z: jnp.sum(mixed(z, x, length_scale=ls)))(x[:1])
+        assert jnp.isfinite(g_ls).all()
+        assert jnp.isfinite(g_mix)
+        assert jnp.isfinite(g_x).all()
+        # Categorical column gradient is zero; continuous columns have nonzero grads.
+        assert float(g_x[0, 1]) == 0.0
+        assert jnp.any(g_x[0, jnp.array([0, 2])] != 0.0)
+
+    def test_equality_and_hash(self):
+        cont = kernels.Matern(nu=2.5)
+        k1 = kernels.MixedKernel(cont_dims=(0,), cat_dims=(1,), continuous_kernel=cont)
+        k2 = kernels.MixedKernel(cont_dims=(0,), cat_dims=(1,), continuous_kernel=cont)
+        assert k1 == k2
+        assert hash(k1) == hash(k2)

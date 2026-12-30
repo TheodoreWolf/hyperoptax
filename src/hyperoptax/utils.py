@@ -35,6 +35,7 @@ class Surrogate:
     ymean: jax.Array  # () exact GLS / profile-MLE constant prior mean
     kernel: kernels.BaseKernel = dataclasses.field(metadata=dict(static=True))
     jitter: float = dataclasses.field(default=1e-6, metadata=dict(static=True))
+    kernel_params: dict | None = None
 
     @classmethod
     def fit(
@@ -46,6 +47,7 @@ class Surrogate:
         length_scale: jax.Array,
         noise: jax.Array | float = 0.0,
         jitter: float = 1e-6,
+        kernel_params: dict | None = None,
     ) -> "Surrogate":
         """Fit a GP with exact closed-form GLS / profile-MLE constant prior mean."""
         dtype = X.dtype
@@ -54,7 +56,8 @@ class Surrogate:
         length_scale = jnp.asarray(length_scale, dtype=dtype)
         noise = jnp.asarray(noise, dtype=dtype)
         m = mask.astype(dtype)
-        K = kernel(X, X, length_scale=length_scale)
+        k_kwargs = {} if kernel_params is None else kernel_params
+        K = kernel(X, X, length_scale=length_scale, **k_kwargs)
         K = K * jnp.outer(m, m) + jitter * jnp.eye(X.shape[0], dtype=dtype)
         K = K + jnp.diag(m * noise + (1.0 - m) * MASK_VARIANCE)
         L = jnp.linalg.cholesky(K)
@@ -77,6 +80,7 @@ class Surrogate:
             ymean=ymean,
             kernel=kernel,
             jitter=jitter,
+            kernel_params=kernel_params,
         )
 
     @property
@@ -92,8 +96,10 @@ class Surrogate:
     def predict(self, X_test: jax.Array) -> tuple[jax.Array, jax.Array]:
         """Marginal posterior ``(mean, std)`` of the latent function at ``X_test``."""
         m = self.mask.astype(self.X.dtype)
+        k_kwargs = {} if self.kernel_params is None else self.kernel_params
         K_star = (
-            self.kernel(X_test, self.X, length_scale=self.length_scale) * m[None, :]
+            self.kernel(X_test, self.X, length_scale=self.length_scale, **k_kwargs)
+            * m[None, :]
         )
         mean = K_star @ self.alpha + self.ymean
         V = jax.scipy.linalg.solve_triangular(self.L, K_star.T, lower=True)

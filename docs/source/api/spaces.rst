@@ -7,15 +7,19 @@ add a leading ``n_parallel`` axis to every leaf.
 
 .. code-block:: python
 
+   import jax
    import jax.numpy as jnp
 
    from hyperoptax import (
+       CategoricalSpace,
        DiscreteSpace,
        LinearSpace,
        LogSpace,
        QLinearSpace,
        QLogSpace,
    )
+
+   activations = CategoricalSpace((jax.nn.relu, jax.nn.gelu, jax.nn.silu))
 
    space = {
        "optimizer": {
@@ -25,10 +29,14 @@ add a leading ``n_parallel`` axis to every leaf.
        "depth": QLinearSpace(2, 8, datatype=jnp.int32),
        "width": QLogSpace(32, 1024, datatype=jnp.int32),
        "batch_size": DiscreteSpace((32, 64, 128, 256)),
+       "activation": activations,
    }
 
-``DiscreteSpace`` values must be numeric. Encode string categories as numbers
-and map them back to labels outside the vmapped objective when needed.
+``DiscreteSpace`` models ordered numeric values, whereas ``CategoricalSpace``
+models unordered choices (strings, callables, enums, etc.) as ``int32`` indices.
+Inside a traced objective, call ``activations.apply(params["activation"], x)``
+to dispatch with ``jax.lax.switch``, or use ``decode_params(space, params)`` on
+the host.
 
 API
 ---

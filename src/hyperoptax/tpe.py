@@ -32,7 +32,13 @@ def _classify_leaf(leaf):
     if isinstance(leaf, sp.LinearSpace):
         return "linear", {}
     if isinstance(leaf, sp.DiscreteSpace):
-        return "discrete", {"values": jnp.array(leaf.values, dtype=jnp.float32)}
+        return "discrete", {
+            "values": jnp.array(leaf.values, dtype=jnp.result_type(float))
+        }
+    if isinstance(leaf, sp.CategoricalSpace):
+        return "categorical", {
+            "values": jnp.arange(leaf.n_values, dtype=jnp.result_type(float))
+        }
     raise TypeError(f"Unsupported space type: {type(leaf).__name__}")
 
 
@@ -42,8 +48,8 @@ class TPESearch(bayesian.BayesianSearch):
 
     EI-weighted observations split at quantile ``gamma``; Gaussian KDE on
     continuous dims (in log-space for LogSpace/QLogSpace), Aitchison–Aitken
-    kernel on DiscreteSpace dims, uniform-prior mixture, and Constant Liar
-    batching for parallel selection.
+    kernel on DiscreteSpace/CategoricalSpace dims, uniform-prior mixture, and
+    Constant Liar batching for parallel selection.
     """
 
     gamma: float = 0.15  # top fraction forming the "good" set
@@ -121,7 +127,7 @@ class TPESearch(bayesian.BayesianSearch):
         n_eff = jnp.maximum(1.0 / (jnp.sum(w * w) + self.eps), 1.0)
         bws = []
         for d, (kind, extras) in enumerate(leaf_kinds):
-            if kind == "discrete":
+            if kind in ("discrete", "categorical"):
                 bws.append(jnp.array(1.0))  # placeholder, unused for discrete
                 continue
             xs_t, lo_t, hi_t = self._transform(
@@ -156,7 +162,7 @@ class TPESearch(bayesian.BayesianSearch):
         for d, (kind, extras) in enumerate(leaf_kinds):
             k_noise, k_prior_sample, k_aux = jax.random.split(dim_keys[d], 3)
             parent_vals = X[parent_idx, d]
-            if kind == "discrete":
+            if kind in ("discrete", "categorical"):
                 values = extras["values"]
                 K = int(values.shape[0])
                 if K == 1:
@@ -206,14 +212,17 @@ class TPESearch(bayesian.BayesianSearch):
         for d, (kind, extras) in enumerate(leaf_kinds):
             xs = X_train[:, d]
             xt = X_test[:, d]
-            if kind == "discrete":
+            if kind in ("discrete", "categorical"):
                 values = extras["values"]
                 K = int(values.shape[0])
-                eq = jnp.isclose(xt[:, None], xs[None, :])
-                kernel = jnp.where(
-                    eq, 1.0 - self.lambda_aa, self.lambda_aa / max(K - 1, 1)
-                )
-                log_k = jnp.log(jnp.maximum(kernel, self.eps))
+                if K == 1:
+                    log_k = jnp.zeros((n_test, n_train))
+                else:
+                    eq = jnp.isclose(xt[:, None], xs[None, :])
+                    kernel = jnp.where(
+                        eq, 1.0 - self.lambda_aa, self.lambda_aa / (K - 1)
+                    )
+                    log_k = jnp.log(jnp.maximum(kernel, self.eps))
                 log_p = -jnp.log(float(K)) * jnp.ones(n_test)
             else:
                 xs_t, lo_t, hi_t = self._transform(
@@ -310,16 +319,9 @@ class TPESearch(bayesian.BayesianSearch):
             key_rest,
         )
 
-        # Transforms are element-wise, so vectorise the n_parallel axis.
-        xs_out = jnp.stack(
-            [leaf.transform(xs_raw[:, i]) for i, leaf in enumerate(leaves)],
-            axis=-1,
-        )  # (n_parallel, n_params)
-
-        batch_params = treedef.unflatten(
-            [xs_out[:, i] for i in range(treedef.num_leaves)]
-        )
-        return batch_params
+        # Transforms are element-wise; unflatten per leaf to preserve mixed dtypes.
+        columns = [leaf.transform(xs_raw[:, i]) for i, leaf in enumerate(leaves)]
+        return treedef.unflatten(columns)
 
     def update_state(self, state, key, results, params):
         """Record new observations in the padded buffers."""
@@ -327,7 +329,7 @@ class TPESearch(bayesian.BayesianSearch):
         if isinstance(params, jax.Array):
             x_new = jnp.atleast_2d(params)
         else:
-            x_new = jnp.stack(jax.tree.leaves(params), axis=-1)
+            x_new = jnp.atleast_2d(jnp.stack(jax.tree.leaves(params), axis=-1))
         x_new = x_new.astype(state.X.dtype)
         n = state.mask.sum()
         return self._write_observation_batch(state, x_new, results, n)

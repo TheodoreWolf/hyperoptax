@@ -37,8 +37,10 @@ def cdist(x: jax.Array, y: jax.Array) -> jax.Array:
         yc = xc if same else y - center
         x_sq = jnp.sum(xc * xc, axis=-1, keepdims=True)
         y_sq = x_sq.T if same else jnp.sum(yc * yc, axis=-1)[None, :]
-        d2 = x_sq + y_sq - 2.0 * jnp.matmul(
-            xc, yc.T, precision=jax.lax.Precision.HIGHEST
+        d2 = (
+            x_sq
+            + y_sq
+            - 2.0 * jnp.matmul(xc, yc.T, precision=jax.lax.Precision.HIGHEST)
         )
         if same:
             d2 = jnp.where(jnp.eye(x.shape[0], dtype=bool), 0.0, d2)
@@ -119,3 +121,122 @@ class Matern(BaseKernel):
             return (1 + K + K**2 / 3) * jnp.exp(-K)
         else:  # nu == inf: RBF kernel
             return jnp.exp(-(dists**2) / 2)
+
+
+class CategoricalKernel(BaseKernel):
+    """ARD exponential Hamming (overlap) kernel for categorical inputs.
+
+    Computes ``exp(-sum_d (x_d != y_d) / length_scale_d)`` where inputs are
+    compared by rounded integer category index. Strictly positive definite with
+    unit diagonal for any positive length scales.
+    """
+
+    def __init__(self, length_scale: float | None = None):
+        self.length_scale = length_scale
+
+    def __eq__(self, other) -> bool:
+        return type(self) is type(other) and self.length_scale == other.length_scale
+
+    def __hash__(self) -> int:
+        return hash((type(self), self.length_scale))
+
+    def __call__(self, x: jax.Array, y: jax.Array, length_scale=None) -> jax.Array:
+        ls = self.length_scale if length_scale is None else length_scale
+        if ls is None:
+            ls = 1.0
+        dtype = jnp.result_type(x, y, float)
+        diff = (jnp.round(x)[:, None, :] != jnp.round(y)[None, :, :]).astype(dtype)
+        inv_ls = 1.0 / jnp.asarray(ls, dtype=dtype)
+        if inv_ls.ndim == 0:
+            dist = jnp.sum(diff, axis=-1) * inv_ls
+        else:
+            dist = jnp.tensordot(diff, inv_ls, axes=([-1], [0]))
+        return jnp.exp(-dist)
+
+
+class MixedKernel(BaseKernel):
+    """Mixed continuous-categorical kernel (CoCaBO / BoTorch style).
+
+    Combines a continuous kernel over ``cont_dims`` and a categorical kernel
+    over ``cat_dims`` via a convex sum-and-product mixture::
+
+        k = (1 - mix) * 0.5 * (k_cont + k_cat) + mix * (k_cont * k_cat)
+
+    With ``mix=1.0`` this reduces to the pure product ``k_cont * k_cat``; with
+    ``mix=0.0`` it is purely additive. Both component kernels have unit
+    diagonal, so ``k(z, z) = 1`` for any ``mix`` in ``[0, 1]``.
+    """
+
+    def __init__(
+        self,
+        cont_dims: tuple[int, ...],
+        cat_dims: tuple[int, ...],
+        continuous_kernel: BaseKernel | None = None,
+        categorical_kernel: BaseKernel | None = None,
+        mix: float = 0.5,
+    ):
+        self.cont_dims = tuple(cont_dims)
+        self.cat_dims = tuple(cat_dims)
+        self.continuous_kernel = (
+            Matern(nu=2.5) if continuous_kernel is None else continuous_kernel
+        )
+        self.categorical_kernel = (
+            CategoricalKernel() if categorical_kernel is None else categorical_kernel
+        )
+        self.mix = float(mix)
+        self.length_scale = self.continuous_kernel.length_scale
+
+    def __eq__(self, other) -> bool:
+        return (
+            type(self) is type(other)
+            and self.cont_dims == other.cont_dims
+            and self.cat_dims == other.cat_dims
+            and self.continuous_kernel == other.continuous_kernel
+            and self.categorical_kernel == other.categorical_kernel
+            and self.mix == other.mix
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                type(self),
+                self.cont_dims,
+                self.cat_dims,
+                self.continuous_kernel,
+                self.categorical_kernel,
+                self.mix,
+            )
+        )
+
+    def __call__(
+        self,
+        x: jax.Array,
+        y: jax.Array,
+        length_scale=None,
+        mix=None,
+    ) -> jax.Array:
+        ls = self.length_scale if length_scale is None else length_scale
+        if not self.cat_dims:
+            return self.continuous_kernel(x, y, length_scale=ls)
+        if not self.cont_dims:
+            return self.categorical_kernel(x, y, length_scale=ls)
+
+        cont_idx = jnp.asarray(self.cont_dims, dtype=jnp.int32)
+        cat_idx = jnp.asarray(self.cat_dims, dtype=jnp.int32)
+
+        ls_arr = None if ls is None else jnp.asarray(ls)
+        if ls_arr is None or ls_arr.ndim == 0:
+            ls_cont, ls_cat = ls, ls
+        else:
+            ls_cont = ls_arr[cont_idx]
+            ls_cat = ls_arr[cat_idx]
+
+        x_cont = x[:, cont_idx]
+        y_cont = x_cont if x is y else y[:, cont_idx]
+        x_cat = x[:, cat_idx]
+        y_cat = x_cat if x is y else y[:, cat_idx]
+
+        k_cont = self.continuous_kernel(x_cont, y_cont, length_scale=ls_cont)
+        k_cat = self.categorical_kernel(x_cat, y_cat, length_scale=ls_cat)
+        m = self.mix if mix is None else mix
+        return (1.0 - m) * 0.5 * (k_cont + k_cat) + m * (k_cont * k_cat)

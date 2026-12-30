@@ -22,6 +22,12 @@ value; when omitted, the search starts at the mode of its length-scale prior.
 The supported Matérn smoothness values are ``0.5``, ``1.5``, ``2.5``, and
 ``float("inf")``. The infinite-smoothness case is equivalent to RBF.
 
+For search spaces containing :class:`~hyperoptax.spaces.CategoricalSpace`
+leaves, :class:`~hyperoptax.bayesian.BayesianSearch` automatically uses
+:class:`~hyperoptax.kernels.CategoricalKernel` (exponential Hamming overlap)
+or :class:`~hyperoptax.kernels.MixedKernel` (CoCaBO-style convex sum and
+product combination of the continuous and categorical kernels).
+
 API
 ---
 

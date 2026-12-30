@@ -27,8 +27,8 @@ Choosing an optimizer
      - Stateless; does not retain observations.
    * - :class:`~hyperoptax.grid.GridSearch`
      - Small, explicitly enumerated grids
-     - Every leaf must be a numeric
-       :class:`~hyperoptax.spaces.DiscreteSpace`. The grid size should be
+     - Every leaf must be a :class:`~hyperoptax.spaces.DiscreteSpace` or
+       :class:`~hyperoptax.spaces.CategoricalSpace`. The grid size should be
        divisible by ``n_parallel``.
    * - :class:`~hyperoptax.bayesian.BayesianSearch`
      - Expensive, smooth objectives
@@ -125,7 +125,12 @@ JAX constraints
 ---------------
 
 * Search-space leaves and objective results must be representable as JAX
-  arrays. String categories are not supported; encode them numerically.
+  arrays. Use :class:`~hyperoptax.spaces.CategoricalSpace` for unordered
+  non-numeric choices (such as activation functions or string labels):
+  optimizers pass ``int32`` category indices inside ``vmap``/``scan``, which can
+  be dispatched via :meth:`~hyperoptax.spaces.CategoricalSpace.apply`
+  (``jax.lax.switch``) or decoded on the host with
+  :func:`~hyperoptax.spaces.decode_params`.
 * Data-dependent Python control flow, variable-shaped outputs, and side effects
   are not compatible with ``optimize_scan``.
 * Parameters that change evaluation shape or duration may not batch cleanly.
