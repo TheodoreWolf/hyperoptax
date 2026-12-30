@@ -17,10 +17,14 @@ from hyperoptax import (
     decode_params,
 )
 
+_enable_x64 = (
+    jax.enable_x64 if hasattr(jax, "enable_x64") else jax.experimental.enable_x64
+)
+
 
 @pytest.fixture(autouse=True)
 def _float64():
-    with jax.experimental.enable_x64():
+    with _enable_x64(True):
         yield
 
 
@@ -406,7 +410,7 @@ class TestBayesianCategorical:
 
     def test_single_choice_categorical_and_float32_mode(self):
         space = {"act": CategoricalSpace(("relu",)), "x": LinearSpace(0.0, 1.0)}
-        with jax.experimental.disable_x64():
+        with _enable_x64(False):
             with pytest.warns(UserWarning, match="float32"):
                 state, opt = BayesianSearch.init(
                     space, n_max=8, n_parallel=2, n_warmup=2, n_hparam_steps=5

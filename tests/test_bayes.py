@@ -8,11 +8,15 @@ from hyperoptax import acquisition as acq
 from hyperoptax import bayesian, kernels
 from hyperoptax import spaces as sp
 
+_enable_x64 = (
+    jax.enable_x64 if hasattr(jax, "enable_x64") else jax.experimental.enable_x64
+)
+
 
 @pytest.fixture(autouse=True)
 def _float64():
     """BayesianSearch follows JAX's precision; test it in the recommended float64."""
-    with jax.experimental.enable_x64():
+    with _enable_x64(True):
         yield
 
 
@@ -877,7 +881,7 @@ class TestInitDefaults:
 
     def test_warns_and_runs_in_float32(self):
         space = {"a": sp.LinearSpace(0.0, 1.0), "b": sp.LogSpace(1e-4, 1.0)}
-        with jax.experimental.disable_x64():
+        with _enable_x64(False):
             with pytest.warns(UserWarning, match="float32"):
                 state, optimizer = bayesian.BayesianSearch.init(space, n_max=6)
             assert state.X.dtype == jnp.float32

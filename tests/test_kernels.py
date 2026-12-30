@@ -4,6 +4,10 @@ import pytest
 
 from hyperoptax import kernels
 
+_enable_x64 = (
+    jax.enable_x64 if hasattr(jax, "enable_x64") else jax.experimental.enable_x64
+)
+
 x = jnp.array([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]])
 y = jnp.array([[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]])
 x_long = jnp.array([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0]])
@@ -151,7 +155,7 @@ class TestCdist:
         )
 
     def test_large_offset_centering_preserves_accuracy_in_float32(self):
-        with jax.experimental.disable_x64():
+        with _enable_x64(False):
             k1, k2 = jax.random.split(jax.random.PRNGKey(1))
             offset = 1e4
             a = offset + jax.random.uniform(k1, (8, 12), dtype=jnp.float32)

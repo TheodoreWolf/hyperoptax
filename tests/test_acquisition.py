@@ -4,6 +4,12 @@ import pytest
 
 from hyperoptax import acquisition as acq
 
+# jax.experimental.enable_x64/disable_x64 were removed in newer JAX in favor of
+# jax.enable_x64(bool); Python 3.10 stays on JAX 0.6.x which only has the former.
+_enable_x64 = (
+    jax.enable_x64 if hasattr(jax, "enable_x64") else jax.experimental.enable_x64
+)
+
 
 class TestGetArgmax:
     def test_ucb_get_argmax_selects_correct_unseen_index(self):
@@ -102,7 +108,7 @@ class TestLogEI:
             assert jnp.allclose(log_ei, expected, rtol=1e-6, atol=1e-6)
 
         # In float64, plain EI is still accurate at z = -6 (crosses _LOG_H_BOUND=-3.5).
-        with jax.experimental.enable_x64():
+        with _enable_x64(True):
             m64 = jnp.array([-3.0, -1.75, -1.0, 0.0, 2.0], dtype=jnp.float64)
             s64 = jnp.full_like(m64, 0.5)
             y64 = jnp.array(0.0, dtype=jnp.float64)
@@ -142,16 +148,16 @@ class TestLogEI:
         assert jnp.allclose(grad_m[-2:], -zs[-2:], rtol=1e-4)
 
     def test_float32_tail_stability(self):
-        with jax.experimental.disable_x64():
+        with _enable_x64(False):
             log_ei = acq.LogEI()
             zs = jnp.array([-1000.0, -100.0, -10.0, -3.5, 0.0, 5.0], dtype=jnp.float32)
             std = jnp.ones_like(zs)
             y_max = jnp.array(0.0, dtype=jnp.float32)
             vals = log_ei(zs, std, y_max=y_max)
             one = jnp.ones(1, dtype=jnp.float32)
-            grad_m = jax.vmap(
-                jax.grad(lambda m: log_ei(m[None], one, y_max=y_max)[0])
-            )(zs)
+            grad_m = jax.vmap(jax.grad(lambda m: log_ei(m[None], one, y_max=y_max)[0]))(
+                zs
+            )
             assert vals.dtype == jnp.float32
             assert jnp.isfinite(vals).all()
             assert jnp.isfinite(grad_m).all()
