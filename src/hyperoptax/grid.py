@@ -14,8 +14,8 @@ class GridSearchState(base.OptimizerState):
     """State for :class:`GridSearch`.
 
     Attributes:
-        grid: Array of shape ``(n_total, n_params)`` containing all parameter
-            combinations, pre-truncated to a multiple of ``n_parallel``.
+        grid: Integer index array of shape ``(n_total, n_params)`` covering all
+            parameter combinations, pre-truncated to a multiple of ``n_parallel``.
         grid_idx: Current position in ``grid``; incremented by ``n_parallel``
             after each call to ``update_state``.
     """
@@ -26,11 +26,12 @@ class GridSearchState(base.OptimizerState):
 
 @dataclasses.dataclass
 class GridSearch(base.Optimizer):
-    """Exhaustive grid search over a discrete search space.
+    """Exhaustive grid search over a finite discrete or categorical search space.
 
-    Iterates through every combination of the provided ``DiscreteSpace`` values
-    in order (or randomly if ``shuffle=True``). All spaces in the search space
-    must be :class:`~hyperoptax.spaces.DiscreteSpace`.
+    Iterates through every combination of the provided ``DiscreteSpace`` and
+    ``CategoricalSpace`` values in order (or randomly if ``shuffle=True``). All
+    leaves in the search space must be :class:`~hyperoptax.spaces.DiscreteSpace`
+    or :class:`~hyperoptax.spaces.CategoricalSpace`.
 
     Attributes:
         shuffle: If ``True``, randomise the traversal order during ``init``.
@@ -46,8 +47,9 @@ class GridSearch(base.Optimizer):
         """Initialise the grid search.
 
         Args:
-            space: A pytree of :class:`~hyperoptax.spaces.DiscreteSpace` objects.
-                All leaves must be ``DiscreteSpace``; mixed spaces are not supported.
+            space: A pytree of :class:`~hyperoptax.spaces.DiscreteSpace` and/or
+                :class:`~hyperoptax.spaces.CategoricalSpace` objects. Continuous
+                spaces are not supported.
             key: Optional PRNG key used when ``shuffle=True``. Falls back to
                 ``PRNGKey(0)`` when ``None``.
             **kwargs: Forwarded to :class:`GridSearch` constructor (e.g. ``n_parallel``,
@@ -56,21 +58,26 @@ class GridSearch(base.Optimizer):
         Returns:
             ``(state, optimizer)`` tuple.
         """
-        is_discrete = jax.tree.map(
-            lambda x: isinstance(x, sp.DiscreteSpace),
+        is_finite = jax.tree.map(
+            lambda x: isinstance(x, (sp.DiscreteSpace, sp.CategoricalSpace)),
             space,
             is_leaf=lambda x: isinstance(x, sp.Space),
         )
-        if not all(jax.tree.leaves(is_discrete)):
-            raise ValueError("GridSearch requires all spaces to be DiscreteSpace.")
+        if not all(jax.tree.leaves(is_finite)):
+            raise ValueError(
+                "GridSearch requires all spaces to be DiscreteSpace or "
+                "CategoricalSpace."
+            )
 
         optimizer = cls(**kwargs)
 
         leaves = jax.tree.leaves(space, is_leaf=lambda x: isinstance(x, sp.Space))
-        values_list = [jnp.array(leaf.values) for leaf in leaves]
-        # TODO: use indexes so that we don't generate the full grid.
-        grids = jnp.meshgrid(*values_list, indexing="ij")
-        # Flatten into (n_total, n_leaves) so grid[i] is the i-th param combination
+        index_ranges = [
+            jnp.arange(len(leaf.values), dtype=jnp.int32) for leaf in leaves
+        ]
+        grids = jnp.meshgrid(*index_ranges, indexing="ij")
+        # Flatten into (n_total, n_leaves) of integer indices so mixed dtypes
+        # and CategoricalSpace choices are preserved per leaf.
         grid = jnp.stack([g.ravel() for g in grids], axis=-1)
         if optimizer.shuffle:
             # key=None falls back to PRNGKey(0); pass key explicitly for reproducibility
@@ -101,11 +108,17 @@ class GridSearch(base.Optimizer):
         rows = jax.lax.dynamic_slice_in_dim(
             state.grid, state.grid_idx, self.n_parallel, axis=0
         )  # (n_parallel, n_leaves)
-        _, treedef = jax.tree.flatten(
+        leaves, treedef = jax.tree.flatten(
             state.space, is_leaf=lambda x: isinstance(x, sp.Space)
         )
-        # Each leaf gets shape (n_parallel,)
-        return treedef.unflatten([rows[:, i] for i in range(treedef.num_leaves)])
+        # Each leaf gets shape (n_parallel,) with its native dtype.
+        columns = [
+            rows[:, i]
+            if isinstance(leaf, sp.CategoricalSpace)
+            else jnp.asarray(leaf.values)[rows[:, i]]
+            for i, leaf in enumerate(leaves)
+        ]
+        return treedef.unflatten(columns)
 
     def update_state(
         self, state: GridSearchState, key, results, params=None

@@ -2,8 +2,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 
+from hyperoptax import kernels, utils
 from hyperoptax import spaces as sp
-from hyperoptax import utils
 
 
 class TestSampleSpacePytree:
@@ -32,7 +32,9 @@ class TestSampleSpacePytree:
 
         # Per-Space bounds
         assert jnp.all(samples["lr"] >= 1e-4) and jnp.all(samples["lr"] <= 1e-1)
-        assert jnp.all(samples["momentum"] >= 0.0) and jnp.all(samples["momentum"] <= 1.0)
+        assert jnp.all(samples["momentum"] >= 0.0) and jnp.all(
+            samples["momentum"] <= 1.0
+        )
         # DiscreteSpace: every sample must be one of the values
         for v in samples["optimizer"]:
             assert int(v) in (0, 1, 2)
@@ -157,3 +159,57 @@ class TestSampleSpaceArray:
         }
         out = utils.sample_space_array(space, jax.random.PRNGKey(0), n=4)
         assert out.shape == (4, 3)
+
+
+class TestSobol:
+    def test_shape_and_range(self):
+        shift = utils.sobol_shift(jax.random.PRNGKey(0), 5)
+        points = utils.sobol(100, 5, shift)  # not a power of two
+        assert points.shape == (100, 5)
+        assert jnp.all((points >= 0.0) & (points <= 1.0))
+
+    def test_power_of_two_block_is_stratified(self):
+        # Each 1-D projection of the first 2**m points has exactly one point
+        # per interval of width 2**-m; a random digital shift preserves that.
+        shift = utils.sobol_shift(jax.random.PRNGKey(1), 4)
+        points = utils.sobol(16, 4, shift)
+        for column in points.T:
+            assert sorted(jnp.floor(column * 16).astype(int).tolist()) == list(
+                range(16)
+            )
+
+    def test_shift_determines_design(self):
+        shift = utils.sobol_shift(jax.random.PRNGKey(2), 3)
+        other = utils.sobol_shift(jax.random.PRNGKey(3), 3)
+        assert jnp.array_equal(utils.sobol(8, 3, shift), utils.sobol(8, 3, shift))
+        assert not jnp.array_equal(utils.sobol(8, 3, shift), utils.sobol(8, 3, other))
+        # A longer design extends a shorter one.
+        assert jnp.array_equal(utils.sobol(16, 3, shift)[:8], utils.sobol(8, 3, shift))
+
+    def test_jit_compatible(self):
+        fn = jax.jit(lambda k: utils.sobol(32, 2, utils.sobol_shift(k, 2)))
+        assert fn(jax.random.PRNGKey(0)).shape == (32, 2)
+
+
+class TestSurrogate:
+    def _make_surrogate(self, noise=1e-3):
+        X = jnp.array([[0.1, 0.2], [0.5, 0.5], [0.9, 0.8], [0.0, 0.0], [0.0, 0.0]])
+        y = jnp.array([0.2, 1.0, 0.3, 0.0, 0.0])
+        mask = jnp.array([True, True, True, False, False])
+        return utils.Surrogate.fit(
+            X, y, mask, kernels.Matern(nu=2.5), jnp.array([0.5, 0.5]), noise=noise
+        )
+
+    def test_is_valid_jax_pytree_and_jittable(self):
+        gp = self._make_surrogate()
+        leaves, treedef = jax.tree_util.tree_flatten(gp)
+        assert len(leaves) == 8
+        assert all(isinstance(leaf, jax.Array) for leaf in leaves)
+        rebuilt = jax.tree_util.tree_unflatten(treedef, leaves)
+        X_test = jnp.array([[0.3, 0.4], [0.7, 0.6]])
+        m1, s1 = jax.jit(lambda s, x: s.predict(x))(gp, X_test)
+        m2, s2 = rebuilt.predict(X_test)
+        assert jnp.allclose(m1, m2)
+        assert jnp.allclose(s1, s2)
+        assert jnp.isfinite(gp.neg_log_marginal_likelihood())
+        assert float(gp.y_max) == pytest.approx(1.0)

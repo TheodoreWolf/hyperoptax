@@ -27,8 +27,8 @@ Choosing an optimizer
      - Stateless; does not retain observations.
    * - :class:`~hyperoptax.grid.GridSearch`
      - Small, explicitly enumerated grids
-     - Every leaf must be a numeric
-       :class:`~hyperoptax.spaces.DiscreteSpace`. The grid size should be
+     - Every leaf must be a :class:`~hyperoptax.spaces.DiscreteSpace` or
+       :class:`~hyperoptax.spaces.CategoricalSpace`. The grid size should be
        divisible by ``n_parallel``.
    * - :class:`~hyperoptax.bayesian.BayesianSearch`
      - Expensive, smooth objectives
@@ -50,6 +50,35 @@ fits exactly.
 
 Grid search builds the full Cartesian product during ``init``. If the grid size
 is not divisible by ``n_parallel``, its incomplete final batch is omitted.
+
+How Bayesian search models the objective
+----------------------------------------
+
+The Gaussian process never sees raw values. Inputs are mapped to the unit cube
+(log spaces in log coordinates) and outputs are standardized at every fit, so
+results do not depend on the units of either. Length scales and an observation
+noise variance are fitted by MAP under log-normal priors; pass
+``length_scale_prior=None`` or ``noise_prior=None`` to ``init`` for maximum
+likelihood. Acquisition settings such as ``EI(xi=...)`` are in standardized
+output units.
+
+The first ``n_warmup`` evaluations follow a randomised Sobol design. Its
+randomisation is fixed by ``BayesianSearch.init(space, key=...)``, so pass a
+different key for each seed.
+
+The model runs in JAX's default precision. Float64 gives better-conditioned
+fits and is recommended:
+
+.. code-block:: python
+
+   import jax
+
+   jax.config.update("jax_enable_x64", True)
+
+This flag is global, so it also changes the default precision of your own JAX
+code. Proposed float parameters are always returned as float32.
+:meth:`~hyperoptax.bayesian.BayesianSearch.predict` returns the posterior mean
+and standard deviation in the objective's original units.
 
 Loop APIs
 ---------
@@ -96,7 +125,12 @@ JAX constraints
 ---------------
 
 * Search-space leaves and objective results must be representable as JAX
-  arrays. String categories are not supported; encode them numerically.
+  arrays. Use :class:`~hyperoptax.spaces.CategoricalSpace` for unordered
+  non-numeric choices (such as activation functions or string labels):
+  optimizers pass ``int32`` category indices inside ``vmap``/``scan``, which can
+  be dispatched via :meth:`~hyperoptax.spaces.CategoricalSpace.apply`
+  (``jax.lax.switch``) or decoded on the host with
+  :func:`~hyperoptax.spaces.decode_params`.
 * Data-dependent Python control flow, variable-shaped outputs, and side effects
   are not compatible with ``optimize_scan``.
 * Parameters that change evaluation shape or duration may not batch cleanly.

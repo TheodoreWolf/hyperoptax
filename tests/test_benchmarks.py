@@ -7,7 +7,8 @@ progress on an easy problem.
 
 import numpy as np
 import pytest
-from benchmarks import BENCHMARKS, OPTIMIZERS, run
+
+from tests.harness import BENCHMARKS, OPTIMIZERS, run
 
 N_BUDGET = 30
 N_SEEDS = 4

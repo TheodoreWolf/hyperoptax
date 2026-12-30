@@ -6,24 +6,27 @@ from hyperoptax.acquisition import (
     UCB,
     BaseHallucination,
     ConstantHallucination,
+    LogEI,
     MeanHallucination,
     SampleHallucination,
     UCBHallucination,
 )
-from hyperoptax.bayesian import BayesianSearch
+from hyperoptax.bayesian import BayesianSearch, LogNormalPrior
 from hyperoptax.grid import GridSearch
 
 # Kernels
-from hyperoptax.kernels import RBF, Matern
+from hyperoptax.kernels import RBF, CategoricalKernel, Matern, MixedKernel
 from hyperoptax.random import RandomSearch
 
 # Search spaces
 from hyperoptax.spaces import (
+    CategoricalSpace,
     DiscreteSpace,
     LinearSpace,
     LogSpace,
     QLinearSpace,
     QLogSpace,
+    decode_params,
 )
 from hyperoptax.tpe import TPESearch
 
@@ -34,13 +37,16 @@ __all__ = [
     "RandomSearch",
     "TPESearch",
     # Spaces
+    "CategoricalSpace",
     "DiscreteSpace",
     "LinearSpace",
     "LogSpace",
     "QLinearSpace",
     "QLogSpace",
+    "decode_params",
     # Acquisition functions
     "EI",
+    "LogEI",
     "PI",
     "UCB",
     "BaseHallucination",
@@ -49,6 +55,10 @@ __all__ = [
     "UCBHallucination",
     "ConstantHallucination",
     # Kernels
+    "CategoricalKernel",
     "Matern",
+    "MixedKernel",
     "RBF",
+    # Hyperparameter priors
+    "LogNormalPrior",
 ]
